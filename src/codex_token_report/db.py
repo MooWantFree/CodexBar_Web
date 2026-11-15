@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     session_id TEXT,
     ordinal INTEGER,
     is_subagent INTEGER NOT NULL DEFAULT 0,
+    is_sidechat INTEGER NOT NULL DEFAULT 0,
     source_kind TEXT NOT NULL,
     timestamp_utc TEXT NOT NULL,
     local_date TEXT NOT NULL,
@@ -148,6 +149,7 @@ CREATE TABLE IF NOT EXISTS session_metadata (
     session_id TEXT PRIMARY KEY,
     parent_session_id TEXT,
     is_subagent INTEGER NOT NULL DEFAULT 0,
+    is_sidechat INTEGER NOT NULL DEFAULT 0,
     CHECK (parent_session_id IS NULL OR parent_session_id != session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_session_metadata_parent
@@ -205,6 +207,7 @@ class Database:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
             self._migrate_usage_events(connection)
+            self._migrate_session_metadata(connection)
             self._migrate_file_state(connection)
             self._migrate_trace_coverage(connection)
             self._migrate_priority_turn_ids(connection)
@@ -219,6 +222,7 @@ class Database:
             "session_id": "TEXT",
             "ordinal": "INTEGER",
             "is_subagent": "INTEGER NOT NULL DEFAULT 0",
+            "is_sidechat": "INTEGER NOT NULL DEFAULT 0",
             "session_service_tier": "TEXT",
             "service_tier": "TEXT NOT NULL DEFAULT 'unknown'",
             "tier_source": "TEXT",
@@ -258,6 +262,14 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_usage_report_tier "
             "ON usage_events(service_tier, event_id, timestamp_utc)"
         )
+
+    @staticmethod
+    def _migrate_session_metadata(connection: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(session_metadata)")}
+        if "is_sidechat" not in columns:
+            connection.execute(
+                "ALTER TABLE session_metadata ADD COLUMN is_sidechat INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _migrate_file_state(connection: sqlite3.Connection) -> None:
@@ -388,6 +400,7 @@ class Database:
             "session_id": None,
             "ordinal": None,
             "is_subagent": 0,
+            "is_sidechat": 0,
             "session_service_tier": None,
             "project_key": None,
             "project_path": None,
@@ -553,14 +566,14 @@ class Database:
         connection.executemany(
             """
             INSERT INTO usage_events (
-                event_id, source_file, session_id, ordinal, is_subagent,
+                event_id, source_file, session_id, ordinal, is_subagent, is_sidechat,
                 source_kind, timestamp_utc, local_date,
                 model, turn_id, response_id, input_tokens, cached_input_tokens,
                 cache_write_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
                 session_service_tier, service_tier, tier_source, pricing_model, project_key, project_path,
                 workspace_root, working_directory
             ) VALUES (
-                :event_id, :source_file, :session_id, :ordinal, :is_subagent,
+                :event_id, :source_file, :session_id, :ordinal, :is_subagent, :is_sidechat,
                 :source_kind, :timestamp_utc, :local_date,
                 :model, :turn_id, :response_id, :input_tokens, :cached_input_tokens,
                 :cache_write_input_tokens, :output_tokens, :reasoning_output_tokens,
@@ -572,7 +585,10 @@ class Database:
                 source_file=excluded.source_file,
                 session_id=COALESCE(excluded.session_id, usage_events.session_id),
                 ordinal=excluded.ordinal,
-                is_subagent=MAX(excluded.is_subagent, usage_events.is_subagent),
+                is_subagent=CASE
+                    WHEN MAX(excluded.is_sidechat, usage_events.is_sidechat) = 1 THEN 0
+                    ELSE MAX(excluded.is_subagent, usage_events.is_subagent) END,
+                is_sidechat=MAX(excluded.is_sidechat, usage_events.is_sidechat),
                 source_kind=excluded.source_kind,
                 timestamp_utc=excluded.timestamp_utc,
                 local_date=excluded.local_date,
@@ -1118,17 +1134,23 @@ class Database:
             parent = parent.strip() if isinstance(parent, str) else None
             if not parent or parent.casefold() == session_id.casefold():
                 parent = None
-            rows.append((session_id, parent, int(bool(values.get("is_subagent") or parent))))
+            is_sidechat = bool(values.get("is_sidechat"))
+            is_subagent = not is_sidechat and bool(values.get("is_subagent") or parent)
+            rows.append((session_id, parent, int(is_subagent), int(is_sidechat)))
         with self.connect() as connection:
             connection.executemany(
                 """
-                INSERT INTO session_metadata(session_id, parent_session_id, is_subagent)
-                VALUES (?, ?, ?)
+                INSERT INTO session_metadata(
+                    session_id, parent_session_id, is_subagent, is_sidechat
+                ) VALUES (?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     parent_session_id=COALESCE(
                         session_metadata.parent_session_id, excluded.parent_session_id
                     ),
-                    is_subagent=MAX(session_metadata.is_subagent, excluded.is_subagent)
+                    is_subagent=CASE
+                        WHEN MAX(session_metadata.is_sidechat, excluded.is_sidechat) = 1 THEN 0
+                        ELSE MAX(session_metadata.is_subagent, excluded.is_subagent) END,
+                    is_sidechat=MAX(session_metadata.is_sidechat, excluded.is_sidechat)
                 """,
                 rows,
             )
@@ -1140,6 +1162,7 @@ class Database:
             str(row["session_id"]): {
                 "parent_session_id": row["parent_session_id"],
                 "is_subagent": bool(row["is_subagent"]),
+                "is_sidechat": bool(row["is_sidechat"]),
             }
             for row in rows
         }

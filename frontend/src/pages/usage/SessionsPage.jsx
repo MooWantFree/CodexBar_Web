@@ -16,7 +16,7 @@ const sessionProjects = row => Array.isArray(row.project_entries) ? row.project_
 export function sessionMatches(row, search) {
   const query = search.trim().toLocaleLowerCase(locale);
   return [row, ...(row.members || [])].some(member =>
-    [member.title, sessionTitle(member), member.key, ...(member.projects || []), ...(member.models || []), ...sessionProjects(member), ...sessionModels(member)].join(' ').toLocaleLowerCase(locale).includes(query));
+    [member.title, sessionTitle(member), member.key, member.is_sidechat ? `sidechat ${t("usage:sidechat")}` : '', ...(member.projects || []), ...(member.models || []), ...sessionProjects(member), ...sessionModels(member)].join(' ').toLocaleLowerCase(locale).includes(query));
 }
 
 function SessionRow({row, group, selection, expanded, onExpand, onSelect}) {
@@ -27,7 +27,8 @@ function SessionRow({row, group, selection, expanded, onExpand, onSelect}) {
   const description = [sessionProjects(row).join(' · ')];
   if (member) description.push(t(ownParent ? "usage:parentSessionOwnUsage" : "usage:childSessionOwnUsage"));
   else if (row.has_children) description.push(t("usage:includesSelfAndChildSessions", {count: row.members.length - 1}));
-  if (row.parent_unknown) description.push(t("usage:subagentParentUnknown"));
+  if (row.is_sidechat) description.push(t(row.parent_unknown ? "usage:sidechatParentUnknown" : "usage:sidechat"));
+  else if (row.parent_unknown) description.push(t("usage:subagentParentUnknown"));
   const depth = member ? Math.max(1, Math.min(8, numeric(row.depth))) : 0;
   return <tr className={`${member ? 'session-member' : 'session-parent'}${selected ? ' selected' : ''}`}>
     <td><div className="session-name" style={{'--session-depth': depth}}>

@@ -623,7 +623,7 @@ def test_scanner_imports_explicit_parent_metadata_without_usage(
 
     assert database.fetch_events() == []
     assert database.session_metadata() == {
-        "child": {"parent_session_id": parent, "is_subagent": is_subagent}
+        "child": {"parent_session_id": parent, "is_subagent": is_subagent, "is_sidechat": False}
     }
 
 
@@ -652,6 +652,7 @@ def test_scanner_relationship_survives_incremental_scan_and_source_removal(tmp_p
     assert Database(database.path).session_metadata()["child"] == {
         "parent_session_id": "parent",
         "is_subagent": True,
+        "is_sidechat": False,
     }
 
 
@@ -670,9 +671,9 @@ def test_scanner_persists_ancestors_without_usage(tmp_path: Path) -> None:
     scanner.scan()
 
     assert database.session_metadata() == {
-        "root": {"parent_session_id": None, "is_subagent": False},
-        "middle": {"parent_session_id": "root", "is_subagent": True},
-        "leaf": {"parent_session_id": "middle", "is_subagent": True},
+        "root": {"parent_session_id": None, "is_subagent": False, "is_sidechat": False},
+        "middle": {"parent_session_id": "root", "is_subagent": True, "is_sidechat": False},
+        "leaf": {"parent_session_id": "middle", "is_subagent": True, "is_sidechat": False},
     }
     assert {event["session_id"] for event in database.fetch_events()} == {"leaf"}
 
@@ -697,7 +698,7 @@ def test_state_database_backfills_deleted_agent_sources_and_titles(tmp_path: Pat
     scanner.scan()
 
     assert database.session_metadata()["deleted-child"] == {
-        "parent_session_id": "parent", "is_subagent": True,
+        "parent_session_id": "parent", "is_subagent": True, "is_sidechat": False,
     }
     assert database.session_titles() == {
         "parent": "主会话", "deleted-child": "历史子代理", "broken-source": "保留标题",

@@ -65,6 +65,8 @@
   "sessionProject": "会话 / 项目",
   "sessionTotal": "会话合计",
   "sessionUsageRanking": "会话用量排行",
+  "sidechat": "侧聊",
+  "sidechatParentUnknown": "侧聊 · 归属未知",
   "sort": "排序",
   "sortAccessibleLabel": "{{label}}：点击按{{direction}}排序",
   "sortByTableHeader": "按表头排序",
