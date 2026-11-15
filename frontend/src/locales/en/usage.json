@@ -68,6 +68,8 @@
   "sessionProject": "Session / project",
   "sessionTotal": "Session total",
   "sessionUsageRanking": "Session usage ranking",
+  "sidechat": "Sidechat",
+  "sidechatParentUnknown": "Sidechat · parent unknown",
   "sort": "Sort",
   "sortAccessibleLabel": "{{label}}: sort {{direction}}",
   "sortByTableHeader": "Sort by table header",

@@ -323,6 +323,7 @@ def _session_bucket(key: str, titles: dict, metadata: dict) -> dict:
         "projects": set(), "models": set(), "project_entries": {}, "model_entries": {},
         "last_activity": "",
         "is_subagent": bool(info.get("is_subagent")), "parent_session_id": parent,
+        "is_sidechat": bool(info.get("is_sidechat")),
     })
     return bucket
 
@@ -388,7 +389,10 @@ def build_sessions_report(
             own[key] = _session_bucket(key, titles, metadata)
         result = _add_session_event(own[key], event, catalog)
         unique_events.append((event, result))
-        own[key]["is_subagent"] |= bool(event.get("is_subagent"))
+        own[key]["is_sidechat"] |= bool(event.get("is_sidechat"))
+        own[key]["is_subagent"] = not own[key]["is_sidechat"] and (
+            own[key]["is_subagent"] or bool(event.get("is_subagent"))
+        )
 
     sessions = {}
     lineages = {}
@@ -426,7 +430,8 @@ def build_sessions_report(
                 "depth": group["member_depths"][key], "scope": "self",
                 "lineage_cycle": group["lineage_cycle"],
                 "parent_unknown": group["lineage_cycle"] or bool(
-                    member["is_subagent"] and not member["parent_session_id"]
+                    (member["is_subagent"] or member["is_sidechat"])
+                    and not member["parent_session_id"]
                 ),
             })
             members.append(member)
@@ -435,6 +440,7 @@ def build_sessions_report(
         root_member = next(member for member in members if member["key"] == root)
         row.update({
             "is_subagent": root_member["is_subagent"],
+            "is_sidechat": root_member["is_sidechat"],
             "parent_unknown": root_member["parent_unknown"], "scope": "tree",
             "session_ids": ordered, "has_children": len(members) > 1, "members": members,
         })

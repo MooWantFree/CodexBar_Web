@@ -283,9 +283,9 @@ def test_session_metadata_preserves_known_relationships(tmp_path: Path) -> None:
     )
 
     assert Database(path).session_metadata() == {
-        "parent": {"parent_session_id": None, "is_subagent": False},
-        "child": {"parent_session_id": "parent", "is_subagent": True},
-        "unknown-child": {"parent_session_id": "parent", "is_subagent": True},
+        "parent": {"parent_session_id": None, "is_subagent": False, "is_sidechat": False},
+        "child": {"parent_session_id": "parent", "is_subagent": True, "is_sidechat": False},
+        "unknown-child": {"parent_session_id": "parent", "is_subagent": True, "is_sidechat": False},
     }
 
 
@@ -301,7 +301,7 @@ def test_session_metadata_rejects_invalid_parent_ids(tmp_path: Path) -> None:
     )
 
     assert database.session_metadata() == {
-        identity: {"parent_session_id": None, "is_subagent": False}
+        identity: {"parent_session_id": None, "is_subagent": False, "is_sidechat": False}
         for identity in ("self", "empty", "number")
     }
 

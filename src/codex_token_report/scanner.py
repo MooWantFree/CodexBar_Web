@@ -17,7 +17,7 @@ from .projects import ProjectIdentity, ProjectResolver
 from .session_quota import SessionQuotaHistory, finalize_quota_samples, quota_candidates
 from .tiers import PriorityTraceScanner, normalize_service_tier
 
-SCANNER_PARSER_VERSION = "7"
+SCANNER_PARSER_VERSION = "8"
 PREFIX_ANCHOR_BYTES = 4096
 
 
@@ -47,7 +47,9 @@ class ParserState:
     session_id: str | None = None
     parent_session_id: str | None = None
     is_subagent: bool = False
+    is_sidechat: bool = False
     subagent_history_start_ordinal: int | None = None
+    sidechat_history_start_ordinal: int | None = None
     current_model: str | None = None
     current_turn_id: str | None = None
     pending_tier_turn_id: str | None = None
@@ -58,6 +60,12 @@ class ParserState:
     project_by_turn: dict[str, ProjectIdentity] = field(default_factory=dict)
     line_number: int = 0
     prefix_anchor: str | None = None
+
+    @property
+    def history_start_ordinal(self) -> int | None:
+        if self.is_sidechat:
+            return self.sidechat_history_start_ordinal
+        return self.subagent_history_start_ordinal if self.is_subagent else None
 
     def to_json(self) -> str:
         payload = asdict(self)
@@ -75,9 +83,11 @@ class ParserState:
                 session_id=payload.get("session_id"),
                 parent_session_id=payload.get("parent_session_id"),
                 is_subagent=bool(payload.get("is_subagent")),
+                is_sidechat=bool(payload.get("is_sidechat")),
                 subagent_history_start_ordinal=payload.get(
                     "subagent_history_start_ordinal"
                 ),
+                sidechat_history_start_ordinal=payload.get("sidechat_history_start_ordinal"),
                 current_model=payload.get("current_model"),
                 current_turn_id=payload.get("current_turn_id"),
                 pending_tier_turn_id=payload.get("pending_tier_turn_id"),
@@ -152,24 +162,34 @@ class SessionScanner:
                         columns = {
                             row[1] for row in source.execute("PRAGMA table_info(threads)")
                         }
-                        if "source" not in columns:
+                        if not {"source", "parent_thread_id", "attached_thread_parent_id"} & columns:
                             continue
+                        source_column = "source" if "source" in columns else "NULL"
                         parent_column = (
                             "parent_thread_id" if "parent_thread_id" in columns else "NULL"
                         )
-                        for identity, origin, parent in source.execute(
-                            f"SELECT id, source, {parent_column} FROM threads"
+                        attached_column = (
+                            "attached_thread_parent_id"
+                            if "attached_thread_parent_id" in columns else "NULL"
+                        )
+                        for identity, origin, parent, attached in source.execute(
+                            f"SELECT id, {source_column}, {parent_column}, {attached_column} "
+                            "FROM threads"
                         ):
                             if isinstance(identity, str) and identity.strip():
                                 relationship = self._session_relationship(
-                                    {"source": origin, "parent_thread_id": parent}, identity
+                                    {"source": origin, "parent_thread_id": parent,
+                                     "attached_thread_parent_id": attached}, identity
                                 )
                                 known = metadata.setdefault(identity, relationship)
                                 known["parent_session_id"] = (
                                     known["parent_session_id"]
                                     or relationship["parent_session_id"]
                                 )
-                                known["is_subagent"] |= relationship["is_subagent"]
+                                known["is_sidechat"] |= relationship["is_sidechat"]
+                                known["is_subagent"] = not known["is_sidechat"] and (
+                                    known["is_subagent"] or relationship["is_subagent"]
+                                )
                     except (sqlite3.Error, ValueError, TypeError):
                         pass
             except (sqlite3.Error, OSError):
@@ -233,6 +253,10 @@ class SessionScanner:
 
     @staticmethod
     def _session_relationship(payload: dict[str, Any], session_id: str) -> dict[str, Any]:
+        attached_parent = payload.get("attached_thread_parent_id")
+        is_sidechat = payload.get("attached_thread") is True or (
+            isinstance(attached_parent, str) and bool(attached_parent.strip())
+        )
         source = payload.get("source")
         if isinstance(source, str):
             try:
@@ -240,7 +264,12 @@ class SessionScanner:
             except (ValueError, TypeError):
                 pass
         candidates = [payload.get("parent_thread_id")]
-        if isinstance(source, dict):
+        if is_sidechat:
+            candidates = [attached_parent, payload.get("forked_from_id"), *candidates]
+            history_base = payload.get("history_base")
+            if isinstance(history_base, dict):
+                candidates.append(history_base.get("thread_id"))
+        elif isinstance(source, dict):
             subagent = source.get("subagent")
             if isinstance(subagent, dict):
                 spawn = subagent.get("thread_spawn")
@@ -256,11 +285,14 @@ class SessionScanner:
             ),
             None,
         )
-        # forked_from_id describes ordinary conversation forks as well as agents;
-        # only an explicit parent_thread_id establishes ownership.
+        # Ordinary forks stay independent. An attached marker establishes a
+        # sidechat; its fork parent is then ownership evidence, not an agent.
         return {
             "parent_session_id": parent,
-            "is_subagent": bool(parent or SessionScanner._is_subagent_source(source)),
+            "is_subagent": not is_sidechat and bool(
+                parent or SessionScanner._is_subagent_source(source)
+            ),
+            "is_sidechat": is_sidechat,
         }
 
     def _parse_timestamp(self, value: str) -> datetime:
@@ -370,10 +402,19 @@ class SessionScanner:
         session_id = str(payload.get("id") or payload.get("session_id") or "") or None
         relationship = self._session_relationship(payload, session_id or "")
         cutoff_value = payload.get("subagent_history_start_ordinal")
+        if relationship["is_sidechat"]:
+            cutoff_value = payload.get("forked_from_ordinal_exclusive")
+            history_base = payload.get("history_base")
+            if (
+                cutoff_value is None and isinstance(history_base, dict)
+                and history_base.get("thread_id") == relationship["parent_session_id"]
+            ):
+                cutoff_value = history_base.get("end_ordinal_exclusive")
         cutoff = None
-        if cutoff_value is not None:
+        if cutoff_value is not None and not isinstance(cutoff_value, bool):
             try:
-                cutoff = int(cutoff_value)
+                value = int(cutoff_value)
+                cutoff = value if value >= 0 else None
             except (TypeError, ValueError):
                 cutoff = None
 
@@ -382,7 +423,9 @@ class SessionScanner:
         state.session_id = session_id
         state.parent_session_id = relationship["parent_session_id"]
         state.is_subagent = relationship["is_subagent"]
-        state.subagent_history_start_ordinal = cutoff
+        state.is_sidechat = relationship["is_sidechat"]
+        state.subagent_history_start_ordinal = cutoff if state.is_subagent else None
+        state.sidechat_history_start_ordinal = cutoff if state.is_sidechat else None
         return incremental and session_id is not None
 
     def _finalize_candidates(
@@ -394,11 +437,11 @@ class SessionScanner:
     ) -> tuple[list[dict[str, Any]], int]:
         events_by_id: dict[str, dict[str, Any]] = {}
         skipped = 0
-        cutoff = state.subagent_history_start_ordinal
+        cutoff = state.history_start_ordinal
         identity_root = state.session_id or source_file
         for candidate in candidates:
             ordinal = int(candidate["ordinal"])
-            if state.is_subagent and cutoff is not None and ordinal < cutoff:
+            if cutoff is not None and ordinal < cutoff:
                 skipped += 1
                 continue
             response_id = candidate["response_id"]
@@ -413,6 +456,7 @@ class SessionScanner:
                     "source_file": source_file,
                     "session_id": state.session_id,
                     "is_subagent": int(state.is_subagent),
+                    "is_sidechat": int(state.is_sidechat),
                 }
             )
             events_by_id[event_id] = candidate
@@ -466,10 +510,9 @@ class SessionScanner:
                     )
                     continue
                 owns_row = not (
-                    state.is_subagent
-                    and state.subagent_history_start_ordinal is not None
+                    state.history_start_ordinal is not None
                     and self._ordinal(row.get("ordinal"), state.line_number)
-                    < state.subagent_history_start_ordinal
+                    < state.history_start_ordinal
                 )
                 if row_type == "event_msg" and owns_row:
                     if payload.get("type") == "thread_settings_applied":
@@ -540,9 +583,11 @@ class SessionScanner:
             state.session_id = retained_state.session_id
             state.parent_session_id = retained_state.parent_session_id
             state.is_subagent = retained_state.is_subagent
+            state.is_sidechat = retained_state.is_sidechat
             state.subagent_history_start_ordinal = (
                 retained_state.subagent_history_start_ordinal
             )
+            state.sidechat_history_start_ordinal = retained_state.sidechat_history_start_ordinal
 
         if incremental and previous_mode == "fallback" and usage_records:
             requires_full_rescan = True
@@ -577,8 +622,8 @@ class SessionScanner:
             superseded_events=superseded,
             quota_samples=finalize_quota_samples(
                 quota_records, session_id=state.session_id,
-                is_subagent=state.is_subagent,
-                history_start_ordinal=state.subagent_history_start_ordinal,
+                is_subagent=state.is_subagent or state.is_sidechat,
+                history_start_ordinal=state.history_start_ordinal,
             ),
         )
 
@@ -672,6 +717,7 @@ class SessionScanner:
                             parsed.state.session_id: {
                                 "parent_session_id": parsed.state.parent_session_id,
                                 "is_subagent": parsed.state.is_subagent,
+                                "is_sidechat": parsed.state.is_sidechat,
                             }
                         }
                     )
@@ -692,8 +738,7 @@ class SessionScanner:
                         append_safe=parsed.append_safe,
                         superseded_events=parsed.superseded_events,
                         copied_history_before_ordinal=(
-                            parsed.state.subagent_history_start_ordinal
-                            if parsed.state.is_subagent else None
+                            parsed.state.history_start_ordinal
                         ),
                     )
                 else:
@@ -710,8 +755,7 @@ class SessionScanner:
                         append_safe=parsed.append_safe,
                         superseded_events=parsed.superseded_events,
                         copied_history_before_ordinal=(
-                            parsed.state.subagent_history_start_ordinal
-                            if parsed.state.is_subagent else None
+                            parsed.state.history_start_ordinal
                         ),
                     )
 

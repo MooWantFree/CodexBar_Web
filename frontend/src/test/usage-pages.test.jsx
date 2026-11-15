@@ -176,6 +176,38 @@ describe('React analytics pages', () => {
     expect(document.getElementById('sessionQuotaPanel')).toBeNull();
   });
 
+  it('shows sidechat own tokens and cost within the parent and opens its self detail', async () => {
+    const side = {...child, is_sidechat: true, calls: 1, total_tokens: 45, api_usd_known: 2.5};
+    const {calls} = mount(SessionsPage, '/sessions', url => {
+      const response = sessionDispatch(url);
+      if (url.pathname === '/api/sessions') return {...response, sessions: [{...group, members: [own, side]}]};
+      if (url.searchParams.get('session') === 'child') return {...response, session: side, total: side};
+      return response;
+    });
+    await screen.findByRole('heading', {name: 'Parent session · Session total'});
+    await userEvent.click(screen.getByRole('button', {name: 'Expand usage for Parent session'}));
+    const row = screen.getByRole('button', {name: 'Child session'}).closest('tr');
+    expect(row.textContent).toContain('Sidechat');
+    expect(row.cells[4].textContent).toBe('45');
+    expect(row.cells[6].textContent).toBe('$2.50');
+    await userEvent.click(screen.getByRole('button', {name: 'Child session'}));
+    await screen.findByRole('heading', {name: 'Child session · Own usage'});
+    expect(document.getElementById('sessionDetailSummary').textContent).toContain('45 Token');
+    expect(document.getElementById('sessionDetailSummary').textContent).toContain('$2.50');
+    expect(calls.some(url => url.pathname === '/api/sessions/detail' && url.searchParams.get('session') === 'child' && url.searchParams.get('scope') === 'self')).toBe(true);
+    expect(sessionMatches({...group, members: [own, side]}, 'sidechat')).toBe(true);
+  });
+
+  it('labels a sidechat with an unknown parent without calling it a subagent', async () => {
+    const side = {...child, has_children: false, members: [], is_sidechat: true, parent_unknown: true};
+    mount(SessionsPage, '/sessions', url => {
+      const response = sessionDispatch(url);
+      return url.pathname === '/api/sessions' ? {...response, sessions: [side]} : response;
+    });
+    const label = await screen.findByText('Project B · Sidechat · parent unknown');
+    expect(label.textContent).not.toContain('Subagent');
+  });
+
   it('sends request sorting and pagination to the server while retaining session scope', async () => {
     const {calls} = mount(SessionsPage, '/sessions?session=parent&session_scope=self', url => {
       const response = sessionDispatch(url);

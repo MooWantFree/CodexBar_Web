@@ -65,6 +65,8 @@
   "sessionProject": "セッション / プロジェクト",
   "sessionTotal": "セッション合計",
   "sessionUsageRanking": "セッション使用量ランキング",
+  "sidechat": "サイドチャット",
+  "sidechatParentUnknown": "サイドチャット · 親不明",
   "sort": "並べ替え",
   "sortAccessibleLabel": "{{label}}：{{direction}}で並べ替え",
   "sortByTableHeader": "表の見出しで並べ替え",
