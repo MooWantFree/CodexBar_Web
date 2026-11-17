@@ -11,6 +11,7 @@ import uvicorn
 
 from .config import SERVER_GRACEFUL_SHUTDOWN_SECONDS, Settings, load_saved_settings
 from .db import Database
+from .instance import InstanceLock, single_instance
 from .main import create_app
 from .pricing_store import PricingStore
 from .scanner import SessionScanner
@@ -71,30 +72,36 @@ def main() -> None:
         run_tray(settings, open_browser=not args.no_browser)
         return
 
-    with bind_server(settings) as (settings, listener):
+    with single_instance(settings, open_browser=not args.no_browser) as instance:
+        if instance is None:
+            return
+        _run_web(settings, instance, open_browser=not args.no_browser)
+
+
+def _run_web(settings: Settings, instance: InstanceLock, *, open_browser: bool) -> None:
+    with bind_server(settings) as (actual, listener):
         server = uvicorn.Server(uvicorn.Config(
-            create_app(settings), host=settings.host, port=settings.port, log_level="info",
+            create_app(actual), host=actual.host, port=actual.port, log_level="info",
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
         ))
-        logging.getLogger("uvicorn.error").info("Web service bound to %s", browser_url(settings))
+        logging.getLogger("uvicorn.error").info("Web service bound to %s", browser_url(actual))
         finished = threading.Event()
 
         def open_when_ready():
             while not finished.wait(0.1):
                 if server.started and not server.should_exit:
-                    webbrowser.open(browser_url(settings))
+                    instance.publish(actual)
+                    if open_browser:
+                        webbrowser.open(browser_url(actual))
                     return
 
-        opener = None
-        if not args.no_browser:
-            opener = threading.Thread(target=open_when_ready, name="codex-report-browser", daemon=True)
-            opener.start()
+        opener = threading.Thread(target=open_when_ready, name="codex-report-browser", daemon=True)
+        opener.start()
         try:
             server.run(sockets=[listener])
         finally:
             finished.set()
-            if opener is not None:
-                opener.join()
+            opener.join()
 
 
 if __name__ == "__main__":
