@@ -11,6 +11,7 @@ from logging.handlers import RotatingFileHandler
 import uvicorn
 
 from .config import SERVER_GRACEFUL_SHUTDOWN_SECONDS, Settings
+from .instance import InstanceLock, single_instance
 from .main import create_app
 from .server import bind_server, browser_url
 
@@ -72,12 +73,14 @@ def _create_icon(open_page, exit_app):
     )
 
 
-def _run_server(settings: Settings, *, open_browser: bool) -> None:
+def _run_server(settings: Settings, instance: InstanceLock, *, open_browser: bool) -> None:
     with bind_server(settings) as (actual, listener):
-        _serve_bound(actual, listener, open_browser=open_browser)
+        _serve_bound(actual, listener, instance, open_browser=open_browser)
 
 
-def _serve_bound(settings: Settings, listener: socket.socket, *, open_browser: bool) -> None:
+def _serve_bound(
+    settings: Settings, listener: socket.socket, instance: InstanceLock, *, open_browser: bool,
+) -> None:
     server = uvicorn.Server(uvicorn.Config(
         create_app(settings), host=settings.host, port=settings.port,
         log_config=None, log_level="info",
@@ -119,6 +122,7 @@ def _serve_bound(settings: Settings, listener: socket.socket, *, open_browser: b
                     return
                 if time.monotonic() >= deadline:
                     raise RuntimeError("本地 Web 服务启动超时")
+            instance.publish(settings)
             if open_browser:
                 open_page()
         except Exception as exc:
@@ -146,6 +150,12 @@ def run_tray(settings: Settings, *, open_browser: bool = True) -> None:
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("托盘模式必须从主线程启动。")
 
+    with single_instance(settings, open_browser=open_browser) as instance:
+        if instance is not None:
+            _run_with_logging(settings, instance, open_browser=open_browser)
+
+
+def _run_with_logging(settings: Settings, instance: InstanceLock, *, open_browser: bool) -> None:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(
         settings.data_dir / "tray.log", maxBytes=2 * 1024 * 1024,
@@ -157,7 +167,7 @@ def run_tray(settings: Settings, *, open_browser: bool = True) -> None:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        _run_server(settings, open_browser=open_browser)
+        _run_server(settings, instance, open_browser=open_browser)
     except BaseException:
         logger.exception("Tray application stopped")
         raise
