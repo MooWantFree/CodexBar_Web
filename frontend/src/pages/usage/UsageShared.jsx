@@ -108,7 +108,7 @@ export function useSummary() {
 
 export const FAST_TITLE = "usage:fastSurchargeDescription";
 export const MODEL_COLUMNS = [["usage:model"], ["usage:calls", 'calls'], ["common:fast", 'fast_calls'], ["common:input", 'input_tokens'], ["usage:cached", 'cached_input_tokens'],
-  ["common:output", 'output_tokens'], ["usage:apiEquivalent", 'api_usd_known'], ["usage:fastApiSurcharge", 'fast_surcharge_usd', FAST_TITLE],
+  ["common:output", 'output_tokens'], ["usage:outputSpeedEstimate", 'output_tokens_per_second', "usage:outputSpeedDescription"], ["usage:apiEquivalent", 'api_usd_known'], ["usage:fastApiSurcharge", 'fast_surcharge_usd', FAST_TITLE],
   ["usage:tierCoverage", 'tier_coverage_percent']];
 
 export function scrollToDetail(ref) {

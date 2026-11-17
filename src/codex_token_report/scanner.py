@@ -14,10 +14,11 @@ from zoneinfo import ZoneInfo
 
 from .db import Database
 from .projects import ProjectIdentity, ProjectResolver
+from .request_timing import observe_request_timing
 from .session_quota import SessionQuotaHistory, finalize_quota_samples, quota_candidates
 from .tiers import PriorityTraceScanner, normalize_service_tier
 
-SCANNER_PARSER_VERSION = "8"
+SCANNER_PARSER_VERSION = "9"
 PREFIX_ANCHOR_BYTES = 4096
 
 
@@ -58,6 +59,7 @@ class ParserState:
     current_project: ProjectIdentity | None = None
     model_by_turn: dict[str, str] = field(default_factory=dict)
     project_by_turn: dict[str, ProjectIdentity] = field(default_factory=dict)
+    request_timing: dict[str, Any] = field(default_factory=dict)
     line_number: int = 0
     prefix_anchor: str | None = None
 
@@ -110,6 +112,7 @@ class ParserState:
                     str(key): ProjectIdentity(**project)
                     for key, project in project_by_turn.items()
                 },
+                request_timing=payload.get("request_timing") or {},
                 line_number=int(payload.get("line_number") or 0),
                 prefix_anchor=payload.get("prefix_anchor"),
             )
@@ -493,6 +496,7 @@ class SessionScanner:
                     row = json.loads(raw_line.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     parse_errors += 1
+                    state.request_timing.clear()
                     continue
                 if not isinstance(row, dict):
                     continue
@@ -514,6 +518,12 @@ class SessionScanner:
                     and self._ordinal(row.get("ordinal"), state.line_number)
                     < state.history_start_ordinal
                 )
+                request_seconds = None
+                if owns_row:
+                    request_seconds = observe_request_timing(
+                        state.request_timing, row,
+                        str(payload.get("turn_id") or "") or state.current_turn_id,
+                    )
                 if row_type == "event_msg" and owns_row:
                     if payload.get("type") == "thread_settings_applied":
                         settings = payload.get("thread_settings")
@@ -573,6 +583,7 @@ class SessionScanner:
                     if usage.get("input_tokens") is not None:
                         parse_errors += 1
                     continue
+                candidate["estimated_work_seconds"] = request_seconds
                 target.append(candidate)
             end_offset = stream.tell()
 

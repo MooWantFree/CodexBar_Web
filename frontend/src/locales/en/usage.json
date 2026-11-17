@@ -88,5 +88,11 @@
   "uncachedInput": "Uncached input {{count}}",
   "unknownProject": "Unknown project",
   "usageByModel": "Usage by model",
-  "usageTrend": "{{name}} · usage trend"
+  "usageTrend": "{{name}} · usage trend",
+  "outputSpeedEstimate": "Output speed (estimated)",
+  "outputSpeedDescription": "Output tokens from timed requests divided by their cumulative estimated duration; output already includes reasoning tokens.",
+  "outputSpeedCaveat": "Excludes identifiable tool waits and idle time between turns; includes queueing, network and local overhead. Requests are grouped by completion time. Requests without timing are excluded.",
+  "tokensPerSecond": "{{value}} token/s",
+  "timedCallsDetail": "Timed requests {{timed}} / {{total}} ({{percent}}%); coverage does not indicate timing accuracy.",
+  "estimatedWorkDetail": "Cumulative estimated time: {{value}} min (concurrent requests counted separately)."
 }

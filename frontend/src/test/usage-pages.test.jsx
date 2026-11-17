@@ -50,6 +50,22 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it('adds one model speed column with timing details and no separate speed panel', async () => {
+  const timed = {...day.models[0], calls: 3, timed_calls: 2, timed_output_tokens: 1000,
+    estimated_work_seconds: 40, output_tokens_per_second: 25, timing_coverage_percent: 66.67};
+  const missing = {...timed, key: 'gpt-6.1-sol', model: 'gpt-6.1-sol', display_name: 'GPT 6.1 Sol',
+    timed_calls: 0, output_tokens_per_second: null, timing_coverage_percent: 0};
+  mount(OverviewPage, '/overview', () => ({total, models: [timed, missing], daily: [day], hourly: [hour]}));
+  const speed = await screen.findByText('25.0 token/s');
+  expect(speed.closest('tbody').id).toBe('modelTable');
+  expect(speed.title).toContain('0.67 min');
+  expect(speed.title).toContain('2 / 3 (66.7%)');
+  expect(speed.title).toContain('Requests without timing are excluded');
+  expect(document.getElementById('modelTable').textContent).toContain('—');
+  expect(screen.queryByRole('heading', {name: 'Output speed (estimated)'})).toBeNull();
+  expect(screen.queryByRole('combobox', {name: 'Output speed model'})).toBeNull();
+});
+
 describe('React analytics pages', () => {
   it('renders all overview KPIs, model breakdown, unknown costs and model charts', async () => {
     mount(OverviewPage, '/overview', () => ({total: {...total, unknown_price_calls: 1, unknown_credit_calls: 1}, models: [{...day.models[0], unknown_price_calls: 1}], daily: [day], hourly: [hour]}));

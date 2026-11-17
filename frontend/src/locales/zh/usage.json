@@ -85,5 +85,11 @@
   "uncachedInput": "普通输入 {{count}}",
   "unknownProject": "未知项目",
   "usageByModel": "按模型统计",
-  "usageTrend": "{{name}} · 用量趋势"
+  "usageTrend": "{{name}} · 用量趋势",
+  "outputSpeedEstimate": "输出速度（估算）",
+  "outputSpeedDescription": "有计时的请求的输出 Token 总数 ÷ 这些请求的累计估算耗时；输出已包含推理 Token。",
+  "outputSpeedCaveat": "排除可识别的工具等待和回合间空闲，仍含排队、网络和本地处理开销；按请求完成时间归入时段。缺少计时的请求不参与计算。",
+  "tokensPerSecond": "{{value}} token/s",
+  "timedCallsDetail": "有计时的请求 {{timed}} / {{total}}（{{percent}}%）；覆盖率不代表计时精度。",
+  "estimatedWorkDetail": "估算累计耗时：{{value}} 分钟（并发分别累计）。"
 }
