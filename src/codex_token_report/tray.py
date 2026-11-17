@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import sys
 import threading
 import time
@@ -11,17 +12,9 @@ import uvicorn
 
 from .config import SERVER_GRACEFUL_SHUTDOWN_SECONDS, Settings
 from .main import create_app
+from .server import bind_server, browser_url
 
 WM_LBUTTONDBLCLK = 0x0203
-
-
-def browser_url(settings: Settings) -> str:
-    host = settings.host
-    if host in {"0.0.0.0", "::"}:
-        host = "127.0.0.1" if host == "0.0.0.0" else "::1"
-    if ":" in host:
-        host = f"[{host}]"
-    return f"http://{host}:{settings.port}"
 
 
 def _icon_type(base_icon):
@@ -80,6 +73,11 @@ def _create_icon(open_page, exit_app):
 
 
 def _run_server(settings: Settings, *, open_browser: bool) -> None:
+    with bind_server(settings) as (actual, listener):
+        _serve_bound(actual, listener, open_browser=open_browser)
+
+
+def _serve_bound(settings: Settings, listener: socket.socket, *, open_browser: bool) -> None:
     server = uvicorn.Server(uvicorn.Config(
         create_app(settings), host=settings.host, port=settings.port,
         log_config=None, log_level="info",
@@ -101,7 +99,7 @@ def _run_server(settings: Settings, *, open_browser: bool) -> None:
 
     def serve():
         try:
-            server.run()
+            server.run(sockets=[listener])
         except BaseException as exc:
             failures.append(exc)
             logging.getLogger(__name__).exception("Web service failed")

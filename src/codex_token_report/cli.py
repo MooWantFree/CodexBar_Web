@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import threading
 import webbrowser
 from pathlib import Path
@@ -13,6 +14,7 @@ from .db import Database
 from .main import create_app
 from .pricing_store import PricingStore
 from .scanner import SessionScanner
+from .server import bind_server, browser_url
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -21,7 +23,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=Path, help="Application data directory")
     parser.add_argument("--timezone", help="IANA timezone, default: Asia/Taipei")
     parser.add_argument("--host", default=None, help="Bind host, default: 127.0.0.1")
-    parser.add_argument("--port", type=int, default=None, help="Bind port, default: 8765")
+    parser.add_argument(
+        "--port", type=int, default=None,
+        help="Preferred port, default: 8765; if unavailable, try ports from 20001",
+    )
     parser.add_argument(
         "--scan-interval-minutes",
         type=int,
@@ -66,13 +71,30 @@ def main() -> None:
         run_tray(settings, open_browser=not args.no_browser)
         return
 
-    if not args.no_browser:
-        url = f"http://{settings.host}:{settings.port}"
-        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(
-        create_app(settings), host=settings.host, port=settings.port, log_level="info",
-        timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
-    )
+    with bind_server(settings) as (settings, listener):
+        server = uvicorn.Server(uvicorn.Config(
+            create_app(settings), host=settings.host, port=settings.port, log_level="info",
+            timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
+        ))
+        logging.getLogger("uvicorn.error").info("Web service bound to %s", browser_url(settings))
+        finished = threading.Event()
+
+        def open_when_ready():
+            while not finished.wait(0.1):
+                if server.started and not server.should_exit:
+                    webbrowser.open(browser_url(settings))
+                    return
+
+        opener = None
+        if not args.no_browser:
+            opener = threading.Thread(target=open_when_ready, name="codex-report-browser", daemon=True)
+            opener.start()
+        try:
+            server.run(sockets=[listener])
+        finally:
+            finished.set()
+            if opener is not None:
+                opener.join()
 
 
 if __name__ == "__main__":

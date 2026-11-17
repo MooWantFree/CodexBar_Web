@@ -8,6 +8,7 @@ import uvicorn
 
 from .config import SERVER_GRACEFUL_SHUTDOWN_SECONDS, Settings
 from .main import create_app
+from .server import bind_server, browser_url
 
 
 def _wait_for_port(host: str, port: int, timeout: float = 15.0) -> None:
@@ -27,26 +28,31 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit("请先运行：uv sync --extra desktop") from exc
 
-    settings = Settings.from_env()
-    config = uvicorn.Config(
-        create_app(settings), host=settings.host, port=settings.port, log_level="warning",
-        timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    _wait_for_port(settings.host, settings.port)
-    webview.create_window(
-        "Codex Token Report",
-        f"http://{settings.host}:{settings.port}",
-        width=1320,
-        height=880,
-        min_size=(980, 680),
-    )
-    webview.start()
-    server.should_exit = True
-    # Allow the HTTP grace period and native chooser termination to finish.
-    thread.join(timeout=10)
+    with bind_server(Settings.from_env()) as (settings, listener):
+        config = uvicorn.Config(
+            create_app(settings), host=settings.host, port=settings.port, log_level="warning",
+            timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            host = settings.host
+            if host in {"0.0.0.0", "::"}:
+                host = "127.0.0.1" if host == "0.0.0.0" else "::1"
+            _wait_for_port(host, settings.port)
+            webview.create_window(
+                "Codex Token Report",
+                browser_url(settings),
+                width=1320,
+                height=880,
+                min_size=(980, 680),
+            )
+            webview.start()
+        finally:
+            server.should_exit = True
+            # Allow the HTTP grace period and native chooser termination to finish.
+            thread.join(timeout=10)
 
 
 if __name__ == "__main__":

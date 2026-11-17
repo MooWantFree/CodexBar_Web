@@ -6,12 +6,13 @@ from codex_token_report.config import SERVER_GRACEFUL_SHUTDOWN_SECONDS, Settings
 
 
 def test_cli_bounds_pending_http_requests_before_lifespan_shutdown(tmp_path, monkeypatch):
-    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data")
+    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data", port=0)
     application = object()
     calls = []
     monkeypatch.setattr(cli.Settings, "from_env", classmethod(lambda _: settings))
     monkeypatch.setattr(cli, "create_app", lambda _: application)
-    monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    monkeypatch.setattr(cli.uvicorn, "Config", lambda app, **kwargs: calls.append((app, kwargs)))
+    monkeypatch.setattr(cli.uvicorn, "Server", lambda _: SimpleNamespace(run=lambda **kw: None))
     monkeypatch.setattr(sys, "argv", ["codex-token-report", "--no-browser"])
     cli.main()
     assert calls[0][0] is application
@@ -19,13 +20,14 @@ def test_cli_bounds_pending_http_requests_before_lifespan_shutdown(tmp_path, mon
 
 
 def test_desktop_bounds_pending_http_requests_before_lifespan_shutdown(tmp_path, monkeypatch):
-    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data")
+    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data", port=0)
     configuration, thread_actions = [], []
     server = SimpleNamespace(run=lambda: None, should_exit=False)
 
     class Thread:
-        def __init__(self, target, daemon):
+        def __init__(self, target, kwargs, daemon):
             assert target is server.run and daemon is True
+            assert len(kwargs["sockets"]) == 1
 
         def start(self):
             thread_actions.append("start")
