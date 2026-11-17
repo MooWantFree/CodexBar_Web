@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     input_tokens INTEGER NOT NULL,
     cached_input_tokens INTEGER NOT NULL,
     cache_write_input_tokens INTEGER NOT NULL,
+    estimated_work_seconds REAL,
     output_tokens INTEGER NOT NULL,
     reasoning_output_tokens INTEGER NOT NULL,
     total_tokens INTEGER NOT NULL,
@@ -219,6 +220,7 @@ class Database:
             for row in connection.execute("PRAGMA table_info(usage_events)").fetchall()
         }
         additions = {
+            "estimated_work_seconds": "REAL",
             "session_id": "TEXT",
             "ordinal": "INTEGER",
             "is_subagent": "INTEGER NOT NULL DEFAULT 0",
@@ -397,6 +399,7 @@ class Database:
     @staticmethod
     def _event_list(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         defaults = {
+            "estimated_work_seconds": None,
             "session_id": None,
             "ordinal": None,
             "is_subagent": 0,
@@ -563,19 +566,21 @@ class Database:
         connection: sqlite3.Connection,
         event_list: list[dict[str, Any]],
     ) -> None:
+        event_list = [dict(event, estimated_work_seconds=event.get("estimated_work_seconds"))
+                      for event in event_list]
         connection.executemany(
             """
             INSERT INTO usage_events (
                 event_id, source_file, session_id, ordinal, is_subagent, is_sidechat,
                 source_kind, timestamp_utc, local_date,
-                model, turn_id, response_id, input_tokens, cached_input_tokens,
+                model, turn_id, response_id, estimated_work_seconds, input_tokens, cached_input_tokens,
                 cache_write_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
                 session_service_tier, service_tier, tier_source, pricing_model, project_key, project_path,
                 workspace_root, working_directory
             ) VALUES (
                 :event_id, :source_file, :session_id, :ordinal, :is_subagent, :is_sidechat,
                 :source_kind, :timestamp_utc, :local_date,
-                :model, :turn_id, :response_id, :input_tokens, :cached_input_tokens,
+                :model, :turn_id, :response_id, :estimated_work_seconds, :input_tokens, :cached_input_tokens,
                 :cache_write_input_tokens, :output_tokens, :reasoning_output_tokens,
                 :total_tokens, :session_service_tier, :service_tier, :tier_source,
                 :pricing_model, :project_key,
@@ -595,6 +600,8 @@ class Database:
                 model=COALESCE(excluded.model, usage_events.model),
                 turn_id=COALESCE(excluded.turn_id, usage_events.turn_id),
                 response_id=COALESCE(excluded.response_id, usage_events.response_id),
+                estimated_work_seconds=COALESCE(
+                    excluded.estimated_work_seconds, usage_events.estimated_work_seconds),
                 input_tokens=excluded.input_tokens,
                 cached_input_tokens=excluded.cached_input_tokens,
                 cache_write_input_tokens=excluded.cache_write_input_tokens,

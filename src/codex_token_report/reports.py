@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
+from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,9 @@ def _empty_bucket(key: str) -> dict[str, Any]:
     return {
         "key": key,
         "calls": 0,
+        "timed_calls": 0,
+        "timed_output_tokens": 0,
+        "estimated_work_seconds": 0.0,
         "input_tokens": 0,
         "uncached_input_tokens": 0,
         "cached_input_tokens": 0,
@@ -83,8 +87,17 @@ def _add_event(
     standard_credits = result.standard_codex_credits or Decimal(0)
     # Normalize and evaluate a request once, while retaining event-order Decimal
     # additions in every grouping (rolling up subtotals changes rounding order).
+    duration = event.get("estimated_work_seconds")
+    has_timing = (
+        isinstance(duration, (int, float)) and not isinstance(duration, bool)
+        and isfinite(duration) and duration > 0
+    )
     for bucket in (primary_bucket, *additional_buckets):
         bucket["calls"] += 1
+        if has_timing:
+            bucket["timed_calls"] += 1
+            bucket["timed_output_tokens"] += output
+            bucket["estimated_work_seconds"] += duration
         bucket["inferred_price_calls"] += inferred
         bucket["input_tokens"] += input_tokens
         bucket["uncached_input_tokens"] += uncached
@@ -127,6 +140,13 @@ def _add_event(
 
 def _serialize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     result = dict(bucket)
+    duration = bucket["estimated_work_seconds"]
+    result["output_tokens_per_second"] = (
+        bucket["timed_output_tokens"] / duration if duration > 0 else None
+    )
+    result["timing_coverage_percent"] = (
+        round(bucket["timed_calls"] / bucket["calls"] * 100, 2) if bucket["calls"] else 0
+    )
     result["api_usd_known"] = float(bucket["api_usd_known"])
     result["standard_api_usd_known"] = float(bucket["standard_api_usd_known"])
     result["fast_surcharge_usd"] = float(bucket["fast_surcharge_usd"])

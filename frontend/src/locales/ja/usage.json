@@ -85,5 +85,11 @@
   "uncachedInput": "通常入力 {{count}}",
   "unknownProject": "不明なプロジェクト",
   "usageByModel": "モデル別使用量",
-  "usageTrend": "{{name}} · 使用量推移"
+  "usageTrend": "{{name}} · 使用量推移",
+  "outputSpeedEstimate": "出力速度（推定）",
+  "outputSpeedDescription": "計測対象の出力トークン総数 ÷ 対象リクエストの累積推定時間。出力には推論トークンを含みます。",
+  "outputSpeedCaveat": "識別可能なツール待機とターン間の空き時間を除外します。キュー、通信、ローカル処理時間を含み、完了時刻で集計します。時間不明のリクエストは計算対象外です。",
+  "tokensPerSecond": "{{value}} token/s",
+  "timedCallsDetail": "計測対象 {{timed}} / {{total}}（{{percent}}%）。カバー率は計測精度を表しません。",
+  "estimatedWorkDetail": "累積推定時間：{{value}} 分（同時実行は個別に加算）。"
 }

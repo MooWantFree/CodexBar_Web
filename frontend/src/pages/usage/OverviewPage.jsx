@@ -1,3 +1,4 @@
+import {OutputSpeed} from '../../components/OutputSpeed';
 import {useMemo, useState} from 'react';
 import {t} from '../../lib/i18n';
 import {formatNumber, formatCompact, money, modelColor, modelName} from '../../lib/format';
@@ -39,8 +40,8 @@ export default function OverviewPage() {
       {loading ? <UsageTableSkeleton columns={MODEL_COLUMNS.length}/>
         : sorted.map(row => <tr key={row.key}><td><i className="model-dot" style={{background: modelColor(row.key)}}/>{modelName(row)}</td>
         <td>{formatNumber(row.calls)}</td><td>{formatNumber(row.fast_calls)}</td><td>{formatNumber(row.input_tokens)}</td><td>{formatNumber(row.cached_input_tokens)}</td><td>{formatNumber(row.output_tokens)}</td>
-        <td><CostValue row={row} models={[row]}/></td><td><CostValue row={row} kind="fast" models={[row]}/></td><td><Coverage value={row.tier_coverage_percent}/></td>
-      </tr>)}{!loading && !models.length && <tr><td colSpan={9}><EmptyState>{t("common:noData")}</EmptyState></td></tr>}
+        <td><OutputSpeed row={row}/></td><td><CostValue row={row} models={[row]}/></td><td><CostValue row={row} kind="fast" models={[row]}/></td><td><Coverage value={row.tier_coverage_percent}/></td>
+      </tr>)}{!loading && !models.length && <tr><td colSpan={MODEL_COLUMNS.length}><EmptyState>{t("common:noData")}</EmptyState></td></tr>}
     </tbody></table></div></section>
   </section></>;
 }
