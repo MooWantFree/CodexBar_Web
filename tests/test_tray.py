@@ -57,16 +57,20 @@ def test_tray_opens_once_on_double_click_and_has_two_menu_items():
 
 @pytest.mark.parametrize("open_browser", [True, False])
 @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+@pytest.mark.parametrize("fallback", [True, False])
 def test_service_continues_until_tray_exit_and_finishes_shutdown(
-    tmp_path, monkeypatch, open_browser, platform,
+    tmp_path, monkeypatch, open_browser, platform, fallback,
 ):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    settings = Settings(codex_home=tmp_path, data_dir=tmp_path, port=port)
+    occupied = socket.socket()
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen()
+    settings = Settings(
+        codex_home=tmp_path, data_dir=tmp_path,
+        port=occupied.getsockname()[1] if fallback else 0,
+    )
     application = FastAPI()
     application.get("/health")(lambda: {"status": "ok"})
-    opened, stopped = [], []
+    opened, stopped, bound_settings = [], [], []
 
     class Icon:
         visible = False
@@ -79,39 +83,51 @@ def test_service_continues_until_tray_exit_and_finishes_shutdown(
             self.closed.set()
 
         def run(self, setup):
+            actual = bound_settings[0]
+            assert actual.port > 0
+            if fallback:
+                assert actual.port >= 20001 and actual.port != settings.port
+            url = tray.browser_url(actual)
             worker = threading.Thread(target=lambda: setup(self))
             worker.start()
             try:
                 deadline = time.monotonic() + 10
                 while open_browser and not opened and time.monotonic() < deadline:
                     time.sleep(0.01)
-                assert opened == ([tray.browser_url(settings)] if open_browser else [])
-                with urlopen(f"{tray.browser_url(settings)}/health", timeout=2) as response:
+                assert opened == ([url] if open_browser else [])
+                with urlopen(f"{url}/health", timeout=2) as response:
                     assert response.status == 200
                 # Opening a webpage leaves the service running.
                 self.open_page()
                 assert not self.closed.is_set()
-                with urlopen(f"{tray.browser_url(settings)}/health", timeout=2) as response:
+                with urlopen(f"{url}/health", timeout=2) as response:
                     assert response.status == 200
             finally:
                 self.exit_app(self)
                 worker.join(timeout=5)
                 stopped.append(self.closed.is_set())
 
-    monkeypatch.setattr(tray, "create_app", lambda _: application)
+    def create_app(actual):
+        bound_settings.append(actual)
+        return application
+
+    monkeypatch.setattr(tray, "create_app", create_app)
     monkeypatch.setattr(tray, "_create_icon", Icon)
     monkeypatch.setattr(tray.webbrowser, "open", opened.append)
     monkeypatch.setattr(tray.sys, "platform", platform)
-    tray.run_tray(settings, open_browser=open_browser)
+    try:
+        tray.run_tray(settings, open_browser=open_browser)
+    finally:
+        occupied.close()
     assert stopped == [True]
     assert len(opened) == (2 if open_browser else 1)
     with pytest.raises(OSError):
-        socket.create_connection(("127.0.0.1", port), timeout=0.2)
+        socket.create_connection(("127.0.0.1", bound_settings[0].port), timeout=0.2)
     assert not any(thread.name == "codex-report-server" for thread in threading.enumerate())
     assert "Application shutdown complete" in (tmp_path / "tray.log").read_text(encoding="utf-8")
 
 
-def test_bind_failure_closes_tray_instead_of_leaving_orphan(tmp_path, monkeypatch):
+def test_server_failure_closes_tray_instead_of_leaving_orphan(tmp_path, monkeypatch):
     class Icon:
         def __init__(self, *_):
             self.closed = threading.Event()
@@ -129,6 +145,10 @@ def test_bind_failure_closes_tray_instead_of_leaving_orphan(tmp_path, monkeypatc
         settings = Settings(
             codex_home=tmp_path, data_dir=tmp_path, port=occupied.getsockname()[1],
         )
+        def fail(*_, **kwargs):
+            raise RuntimeError("application startup failed")
+
+        monkeypatch.setattr(tray.uvicorn.Server, "run", fail)
         monkeypatch.setattr(tray, "create_app", lambda _: FastAPI())
         monkeypatch.setattr(tray, "_create_icon", Icon)
         with pytest.raises(RuntimeError, match="托盘服务异常退出"):
