@@ -1,6 +1,6 @@
 {
   "anExactRangeRequiresTwoResetTimes": "正確な範囲には、2 つのリセット時刻と対応する日付が必要です。",
-  "apiEquivalentAmountsAreEstimatedFromLocal": "API 相当額はローカルログから推定します。ログにアカウント識別情報がないため、現在のアカウントの使用量か確認できません。各期間の集計範囲は重複する場合があるため、金額を合算しないでください。",
+  "apiEquivalentAmountsAreEstimatedFromLocal": "換算額はローカル呼び出しから推定します。ログにアカウント識別情報はありません。期間が重複する場合があるため、金額は別々に確認してください。",
   "apiKeyBedrockAuthenticationIsInUse": "API Key / Bedrock を使用中のため、サブスクリプションの利用枠を取得できません。",
   "aValidQuotaSnapshotResetTimeOr": "有効な利用枠のスナップショット、リセット時刻、または期間の長さがないため、集計範囲を特定できません。",
   "aValidQuotaSnapshotTimeIsMissing": "有効な利用枠スナップショットの時刻がありません。利用枠を更新してから計算してください。",

@@ -45,8 +45,9 @@ def override(store, model="gpt-5.6-sol"):
                                "api_fast_multiplier": Decimal(3)})
 
 
-def test_snapshot_survives_price_changes_reparse_and_restart(tmp_path):
+def test_snapshot_survives_price_changes_reparse_and_restart(tmp_path, published_fast_rates):
     db = Database(tmp_path / "usage.sqlite3")
+    published_fast_rates(db, {"gpt-5.6-sol": 2.5})
     store = PricingStore(database=db)
     original = event("old")
     store_events(db, [original])
@@ -56,7 +57,7 @@ def test_snapshot_survives_price_changes_reparse_and_restart(tmp_path):
     current = build_report(store.prepare_events(db.fetch_events(), "current"), store.catalog(),
                            start=None, end=None)["total"]
     assert current["api_usd_known"] > old["api_usd_known"]
-    assert current["fast_surcharge_usd"] == pytest.approx(current["standard_api_usd_known"] * 2)
+    assert current["fast_surcharge_usd"] == pytest.approx(current["standard_api_usd_known"] * 1.5)
     # Source reparsing replaces events but must not discard their immutable price reference.
     store_events(db, [original])
     reopened = PricingStore(database=Database(db.path))
@@ -91,7 +92,7 @@ def test_delayed_scan_selects_price_revision_at_request_time(tmp_path):
 def test_unknown_model_stays_unknown_in_original_snapshot(tmp_path):
     db = Database(tmp_path / "usage.sqlite3")
     store = PricingStore(database=db)
-    store_events(db, [event("unknown", model="not-priced")])
+    store_events(db, [event("unknown", model="not-priced", service_tier="standard")])
     override(store, "not-priced")
     frozen = build_report(store.prepare_events(db.fetch_events(), "snapshot"), store.catalog(),
                           start=None, end=None)
@@ -113,8 +114,9 @@ def test_hourly_totals_timezone_and_repeated_dst_hour():
     assert sum(row["api_usd_known"] for row in report["hourly"]) == pytest.approx(report["total"]["api_usd_known"])
 
 
-def test_sessions_hourly_and_all_exports_share_price_mode_and_range(tmp_path):
+def test_sessions_hourly_and_all_exports_share_price_mode_and_range(tmp_path, published_fast_rates):
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data", scan_interval_minutes=0))
+    published_fast_rates(app.state.database, {"gpt-5.6-sol": 2.5})
     store_events(app.state.database, [event("one"), event("two", "2026-09-20T02:20:00+00:00", session="two"),
                                       event("three", "2026-09-20T03:00:00+00:00", session="two", model="unknown-model")])
     app.state.database.save_session_titles({"one": "修复 <页面>", "two": "第二个任务"})
@@ -165,7 +167,9 @@ def test_session_request_pagination_and_isolation(tmp_path):
 
 
 def test_session_groups_follow_explicit_multilevel_ancestry_without_double_counting():
-    catalog = PriceCatalog.load_default()
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, subscription_fast_multipliers={"gpt-5.6-sol": 2.5},
+    )
     events = [
         event("root-call", session="root", service_tier="standard"),
         event("child-call", session="child", is_subagent=1),
@@ -235,8 +239,11 @@ def test_session_cycles_and_unknown_parents_do_not_invent_a_root():
     assert all(not row["has_children"] for row in rows)
 
 
-def test_session_tree_and_self_details_share_range_prices_and_requests(tmp_path, monkeypatch):
+def test_session_tree_and_self_details_share_range_prices_and_requests(
+    tmp_path, monkeypatch, published_fast_rates,
+):
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data", scan_interval_minutes=0))
+    published_fast_rates(app.state.database, {"gpt-5.6-sol": 2.5})
     metadata = {
         "root": {"parent_session_id": None, "is_subagent": False},
         "middle": {"parent_session_id": "root", "is_subagent": True},
@@ -289,8 +296,11 @@ def test_session_tree_and_self_details_share_range_prices_and_requests(tmp_path,
 @pytest.mark.parametrize("direction", ["ascending", "descending"])
 @pytest.mark.parametrize("field", ["input_tokens", "cached_input_tokens", "output_tokens",
                                    "api_usd_known", "fast_surcharge_usd"])
-def test_session_request_sorting_precedes_pagination(tmp_path, field, direction):
+def test_session_request_sorting_precedes_pagination(
+    tmp_path, field, direction, published_fast_rates,
+):
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data", scan_interval_minutes=0))
+    published_fast_rates(app.state.database, {"gpt-5.6-sol": 2.5})
     events = [event(str(i), f"2026-09-20T01:{i:02d}:00+00:00",
                     input_tokens=100 + i, cached_input_tokens=i, output_tokens=i)
               for i in range(55)]
@@ -318,8 +328,9 @@ def test_session_request_sorting_precedes_pagination(tmp_path, field, direction)
 ])
 def test_session_request_sorting_includes_standard_estimates(tmp_path, monkeypatch, direction, expected):
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data", scan_interval_minutes=0))
-    catalog = PriceCatalog.load_default()
-    catalog.models["gpt-5.6-sol"]["api_fast_multiplier"] = None
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, subscription_fast_multipliers={"gpt-6.1-sol": 2.5},
+    )
     monkeypatch.setattr(app.state.pricing, "catalog", lambda: catalog)
     store_events(app.state.database, [
         event("standard-estimate"),

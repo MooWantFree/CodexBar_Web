@@ -12,6 +12,7 @@ from .db import Database
 
 BOUNDARY_TOLERANCE = 120
 CONFIRM_AFTER = 60
+IDLE_BOUNDARY_TOLERANCE = 30
 CANDIDATE_TTL = 15 * 60
 
 
@@ -67,14 +68,21 @@ def _transition(previous: dict, current: dict, now: float) -> tuple[float | None
         and baseline["used_percent"] - current["used_percent"] >= 1
         and baseline["observed_at"] < start <= now
     ):
-        if pending and (
-            0 <= now - pending["observed_at"] <= CANDIDATE_TTL
-            and abs(after - pending["resets_at"]) <= BOUNDARY_TOLERANCE
-            and current["used_percent"] >= pending["used_percent"]
-        ):
-            if now - pending["observed_at"] >= CONFIRM_AFTER:
-                return pending["reset_at"], None
-            return None, pending
+        if pending:
+            elapsed = now - pending["observed_at"]
+            # A 0% reading can report a rolling full-window deadline. Use a
+            # tolerance shorter than the confirmation interval for this candidate.
+            tolerance = (
+                IDLE_BOUNDARY_TOLERANCE if pending["used_percent"] == 0 else BOUNDARY_TOLERANCE
+            )
+            if (
+                0 <= elapsed <= CANDIDATE_TTL
+                and abs(after - pending["resets_at"]) <= tolerance
+                and current["used_percent"] >= pending["used_percent"]
+            ):
+                if elapsed >= CONFIRM_AFTER:
+                    return pending["reset_at"], None
+                return None, pending
         return None, {**current, "reset_at": start, "observed_at": now}
     return None, None
 

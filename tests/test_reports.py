@@ -1,3 +1,4 @@
+from copy import deepcopy
 from decimal import Decimal, localcontext
 
 import pytest
@@ -25,9 +26,10 @@ def test_report_splits_fast_calls_and_surcharge() -> None:
         "reasoning_output_tokens": 2,
     }
 
-    report = build_report(
-        [event], PriceCatalog.load_default(), start="2026-09-20", end="2026-09-20"
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, subscription_fast_multipliers={"gpt-5.6-terra": 2.5},
     )
+    report = build_report([event], catalog, start="2026-09-20", end="2026-09-20")
     total = report["total"]
 
     assert total["fast_calls"] == 1
@@ -35,8 +37,8 @@ def test_report_splits_fast_calls_and_surcharge() -> None:
     assert total["unknown_tier_calls"] == 0
     assert total["tier_coverage_percent"] == 100
     assert total["standard_api_usd_known"] == pytest.approx(0.000284)
-    assert total["api_usd_known"] == pytest.approx(0.000568)
-    assert total["fast_surcharge_usd"] == pytest.approx(0.000284)
+    assert total["api_usd_known"] == pytest.approx(0.00071)
+    assert total["fast_surcharge_usd"] == pytest.approx(0.000426)
     assert report["daily"][0]["models"][0]["model"] == "gpt-5.6-terra"
     assert sum(item["total_tokens"] for item in report["daily"][0]["models"]) == total[
         "total_tokens"
@@ -45,7 +47,6 @@ def test_report_splits_fast_calls_and_surcharge() -> None:
 
 def test_fast_missing_multiplier_is_counted_as_unknown_not_free():
     catalog = PriceCatalog.load_default()
-    catalog.models["gpt-6.1-sol"]["api_fast_multiplier"] = None
     event = {"local_date": "2026-10-01", "model": "gpt-6.1-sol",
              "service_tier": "priority", "input_tokens": 100, "cached_input_tokens": 20,
              "cache_write_input_tokens": 0, "output_tokens": 10, "reasoning_output_tokens": 0}
@@ -61,12 +62,14 @@ def test_fast_missing_multiplier_is_counted_as_unknown_not_free():
 def test_report_prices_each_event_once_and_preserves_bucket_totals(
     monkeypatch, with_timestamps, fast_standard_fallback,
 ) -> None:
-    catalog = PriceCatalog.load_default()
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, subscription_fast_multipliers={"gpt-5.6-terra": 2},
+    )
     snapshot = PriceCatalog(catalog.payload)
-    snapshot.models["gpt-5.6-terra"]["api_usd"].update(
+    snapshot.models["gpt-5.6-sol"] = deepcopy(snapshot.models["gpt-5.6-terra"])
+    snapshot.models["gpt-5.6-sol"]["api_usd"].update(
         {"input": 10, "cached_input": 1, "output": 30}
     )
-    snapshot.models["gpt-5.6-terra"]["api_fast_multiplier"] = None
     base = {
         "local_date": "2026-10-01",
         "model": "gpt-5.6-terra",
@@ -81,7 +84,8 @@ def test_report_prices_each_event_once_and_preserves_bucket_totals(
         dict(base),
         {**base, "service_tier": "fast"},
         {
-            **base, "service_tier": "priority", "_price_catalog": snapshot,
+            **base, "service_tier": "priority", "pricing_model": "gpt-5.6-sol",
+            "_price_catalog": snapshot,
             "price_snapshot": {"inferred": True},
         },
         {
@@ -117,7 +121,7 @@ def test_report_prices_each_event_once_and_preserves_bucket_totals(
 
     assert calculations == [
         (catalog, "gpt-5.6-terra"), (catalog, "gpt-5.6-terra"),
-        (snapshot, "gpt-5.6-terra"), (catalog, "gpt-5.6-luna"),
+        (snapshot, "gpt-5.6-sol"), (catalog, "gpt-5.6-luna"),
         (catalog, "unpriced-model"),
     ]
     total = report["total"]
@@ -263,7 +267,9 @@ def session_label_event(key, **fields):
 
 @pytest.mark.parametrize("scope", ["projects", "sessions"])
 def test_grouped_reports_reuse_prices_for_model_and_session_buckets(monkeypatch, scope):
-    catalog = PriceCatalog.load_default()
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, subscription_fast_multipliers={"gpt-5.6-terra": 2},
+    )
     first = session_label_event(
         "root-event", session_id="root", model="gpt-5.6-terra",
         project_key="alpha", project_path="E:/Code/alpha",

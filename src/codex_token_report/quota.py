@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from .db import Database
+from .proxy import proxy_environment, saved_proxy_url
 from .quota_archive import QuotaArchive
 from .quota_history import QuotaHistory, account_key
 
@@ -92,18 +93,24 @@ def _codex_command() -> list[str]:
 
 
 class CodexRPC:
-    def __init__(self, codex_home: Path, timeout: float = 30):
+    def __init__(self, codex_home: Path, timeout: float = 30, *, proxy_url: str | None = None):
         self.codex_home = codex_home
         self.timeout = timeout
+        self.proxy_url = proxy_url
         self.messages: queue.Queue[str | None] = queue.Queue()
         self.request_id = 0
 
     def __enter__(self) -> Self:
         env = {**os.environ, "CODEX_HOME": str(self.codex_home)}
+        options = ["-s", "read-only", "-a", "never"]
+        if self.proxy_url:
+            env = proxy_environment(env, self.proxy_url)
+            # System and PAC routes can take precedence over the environment.
+            options.extend(("-c", "features.respect_system_proxy=false"))
         self.deadline = time.monotonic() + self.timeout
         try:
             self.process = subprocess.Popen(
-                [*_codex_command(), "-s", "read-only", "-a", "never", "app-server"],
+                [*_codex_command(), *options, "app-server"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -303,12 +310,14 @@ class QuotaService:
         self.history = QuotaHistory(database, timezone) if database else None
         self.scope_salt = secrets.token_hex(16)
         self.value_history = value_history
+        self.database = database
         self.archive = QuotaArchive(database, codex_home) if database else None
         self._active_account_key: str | None = None
         self._history_account_key: str | None = None
 
     def _fetch(self) -> dict:
-        with CodexRPC(self.codex_home) as rpc:
+        proxy_url = saved_proxy_url(self.database) if self.database is not None else None
+        with CodexRPC(self.codex_home, proxy_url=proxy_url) as rpc:
             auth_refreshed = False
             try:
                 account = rpc.request("account/read", {"refreshToken": False}).get("account")

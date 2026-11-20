@@ -852,10 +852,16 @@ class Database:
         turns: Iterable[dict[str, Any]],
         reset: bool,
     ) -> None:
-        turn_list = list(turns)
+        tier_requests = []
+        model_requests = []
+        for turn in turns:
+            if turn["requested_tier"] == "unknown":
+                model_requests.append(turn)
+            else:
+                tier_requests.append(turn)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            upsert = """
+            insert_turn = """
                 INSERT INTO priority_turns (
                     source_path, turn_id, thread_id, pricing_model, requested_tier,
                     trace_timestamp_utc, source_row_id
@@ -863,6 +869,8 @@ class Database:
                     :source_path, :turn_id, :thread_id, :pricing_model, :requested_tier,
                     :trace_timestamp_utc, :source_row_id
                 )
+            """
+            upsert = insert_turn + """
                 ON CONFLICT(source_path, turn_id) DO UPDATE SET
                     thread_id=excluded.thread_id,
                     pricing_model=COALESCE(excluded.pricing_model, priority_turns.pricing_model),
@@ -871,8 +879,21 @@ class Database:
                     source_row_id=excluded.source_row_id
             """
             if not reset:
-                upsert += " WHERE excluded.source_row_id >= priority_turns.source_row_id"
-            connection.executemany(upsert, turn_list)
+                upsert += (
+                    " WHERE excluded.source_row_id >= priority_turns.source_row_id"
+                    " OR priority_turns.requested_tier = 'unknown'"
+                )
+            connection.executemany(upsert, tier_requests)
+            # A request without a tier supplies the model even if the tier was
+            # recorded separately. Keep the tier's chronology and model evidence.
+            connection.executemany(
+                insert_turn + """
+                ON CONFLICT(source_path, turn_id) DO UPDATE SET
+                    pricing_model=excluded.pricing_model
+                WHERE priority_turns.pricing_model IS NULL
+                """,
+                reversed(model_requests),
+            )
             if coverage_start_utc and coverage_end_utc:
                 connection.execute(
                     """
@@ -934,7 +955,7 @@ class Database:
                         trace.requested_tier,
                         trace.pricing_model AS trace_model,
                         CASE
-                            WHEN trace.turn_id IS NOT NULL THEN 3
+                            WHEN trace.requested_tier IN ('standard', 'priority') THEN 3
                             WHEN event.session_service_tier IN ('standard', 'priority') THEN 2
                             WHEN event.turn_id IS NOT NULL AND event.turn_id != ''
                                 AND EXISTS (
@@ -949,7 +970,6 @@ class Database:
                     LEFT JOIN priority_turns AS trace
                       ON trace.source_path = ?
                      AND trace.turn_id = event.turn_id
-                     AND trace.requested_tier IN ('standard', 'priority')
                 ), targets AS (
                     SELECT
                         event_id,
@@ -965,7 +985,7 @@ class Database:
                             WHEN 1 THEN 'logs_2_absence'
                             ELSE NULL
                         END AS new_source,
-                        CASE WHEN evidence_level = 3
+                        CASE WHEN evidence_level = 3 OR NULLIF(TRIM(model), '') IS NULL
                             THEN COALESCE(trace_model, model)
                             ELSE model
                         END AS new_model

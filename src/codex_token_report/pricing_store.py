@@ -12,9 +12,11 @@ from urllib.parse import quote
 
 import httpx
 
+from .codex_speed import SPEED_CACHE_KEY, SPEED_PRICING_SOURCE
 from .db import Database
 from .models_dev import CATALOG_CACHE_KEY, CATALOG_URL, fetch_catalog, parse_model, valid_models
 from .pricing import API_FAST_MULTIPLIERS, FAST_PRICING_VERSION, PriceCatalog
+from .proxy import saved_proxy_url
 
 _DOCS_HOST = "developers.openai.com"
 _MODEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -31,9 +33,11 @@ class PricingStore:
         *,
         database: Database,
         fetch_models: Callable[[], dict[str, Any]] | None = None,
+        fetch_speed_multipliers: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.database = database
         self._fetch_models_override = fetch_models
+        self._fetch_speed_multipliers = fetch_speed_multipliers
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         bundled = PriceCatalog.load_default().payload
@@ -166,6 +170,10 @@ class PricingStore:
             return None
         return json.loads(cached)
 
+    def _cached_speed_multipliers(self) -> dict[str, Any] | None:
+        cached = self.database.get_metadata(SPEED_CACHE_KEY)
+        return json.loads(cached) if cached is not None else None
+
     @staticmethod
     def _apply_model(
         payload: dict, model: str, parsed: dict, fetched_at: str,
@@ -213,7 +221,13 @@ class PricingStore:
                 entry["api_fast_multiplier"] = float(multiplier) if multiplier != "unknown" else None
                 entry.pop("api_usd_long_context", None)
                 entry["manual_price_override"] = True
-            return PriceCatalog(payload)
+            speed = self._cached_speed_multipliers()
+            subscription_fast = {
+                model: rates["fast"]["included_usage"]
+                for model, rates in (speed or {}).get("models", {}).items()
+                if "fast" in rates
+            }
+            return PriceCatalog(payload, subscription_fast_multipliers=subscription_fast)
 
     @staticmethod
     def _rates(entry: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -284,6 +298,7 @@ class PricingStore:
                 "refresh_attempted_at": row["refresh_attempted_at"],
                 "refresh_error": row["refresh_error"],
                 "models": items,
+                "speed_multipliers": self._cached_speed_multipliers(),
             }
 
     def set_override(self, model: str, values: dict[str, Decimal | None]) -> None:
@@ -323,13 +338,19 @@ class PricingStore:
     def _fetch_models(self) -> dict[str, Any]:
         if self._fetch_models_override is not None:
             return self._fetch_models_override()
-        return fetch_catalog()
+        return fetch_catalog(proxy_url=saved_proxy_url(self.database))
 
     def refresh_on_startup(
         self, timezone: str, *, now: datetime | None = None,
     ) -> dict[str, Any] | None:
         instant = now or datetime.now(UTC)
         cache = self._cached_models()
+        speed_cache = self._cached_speed_multipliers()
+        speed_current = self._fetch_speed_multipliers is None or (
+            speed_cache is not None
+            and timedelta(0) <= instant - datetime.fromisoformat(speed_cache["fetched_at"])
+            < timedelta(hours=24)
+        )
         if cache:
             elapsed = instant - datetime.fromisoformat(cache["fetched_at"])
             missing = False
@@ -339,7 +360,7 @@ class PricingStore:
                 except (TypeError, ValueError):
                     missing = True
                     break
-            if timedelta(0) <= elapsed < timedelta(hours=24) and not missing:
+            if timedelta(0) <= elapsed < timedelta(hours=24) and not missing and speed_current:
                 return None
         if not self.database.claim_pricing_refresh(instant):
             return None
@@ -386,6 +407,19 @@ class PricingStore:
                 except (TypeError, ValueError) as exc:
                     failed[model] = str(exc)
 
+            speed_updated = False
+            if self._fetch_speed_multipliers is not None:
+                try:
+                    speed_models = self._fetch_speed_multipliers()
+                    self.database.set_metadata(SPEED_CACHE_KEY, json.dumps({
+                        "fetched_at": now.isoformat(),
+                        "source_url": SPEED_PRICING_SOURCE,
+                        "models": speed_models,
+                    }, ensure_ascii=False))
+                    speed_updated = True
+                except (httpx.HTTPError, UnicodeError, ValueError, TypeError) as exc:
+                    failed["ChatGPT Learn"] = str(exc)
+
             fetched_at = now.isoformat() if updated else row["fetched_at"]
             if updated:
                 payload["as_of"] = now.date().isoformat()
@@ -405,4 +439,5 @@ class PricingStore:
                 "failed_models": failed,
                 "unavailable_models": unavailable,
                 "fetched_at": fetched_at,
+                "speed_multipliers_updated": speed_updated,
             }

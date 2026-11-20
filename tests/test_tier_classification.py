@@ -1,9 +1,21 @@
+import json
+import sqlite3
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from codex_token_report.db import Database
+from codex_token_report.pricing import PriceCatalog
+from codex_token_report.reports import (
+    build_projects_report,
+    build_report,
+    build_sessions_report,
+    request_rows,
+)
+from codex_token_report.tiers import PriorityTraceScanner
 
 
 def _event(event_id: str, **overrides: Any) -> dict[str, Any]:
@@ -196,3 +208,58 @@ def test_source_switch_and_new_coverage_reclassify_history(tmp_path: Path) -> No
         "standard": 3, "priority": 1, "unknown": 0,
     }
     assert _take_updates(database) == ["gap"]
+
+
+def test_reports_group_blank_usage_model_using_matched_requests(tmp_path: Path) -> None:
+    trace_path = tmp_path / "logs_2.sqlite"
+    database = _database(tmp_path, [
+        _event("fast", model=None, pricing_model=None),
+        _event("model-only", model=" ", pricing_model=None, session_service_tier="standard"),
+        _event("named", model="gpt-5.6-sol", pricing_model="gpt-5.6-sol"),
+        _event("no-model", model=None, pricing_model=None),
+    ])
+    catalog = PriceCatalog.load_default()
+    before = build_report(database.fetch_events(), catalog, start=None, end=None)
+    assert {row["key"]: row["calls"] for row in before["models"]} == {
+        "gpt-5.6-sol": 1, "unknown": 3,
+    }
+
+    payloads = [
+        ("fast", {"model": "gpt-6.1-sol", "service_tier": "priority"}),
+        ("model-only", {"model": "gpt-6.1-sol"}),
+        ("named", {"model": "gpt-6.1-sol", "service_tier": "priority"}),
+        ("no-model", {"service_tier": "priority"}),
+    ]
+    utc_timestamp = int(datetime.fromisoformat("2026-09-20T00:30:00+00:00").timestamp())
+    with closing(sqlite3.connect(trace_path)) as connection, connection:
+        connection.execute("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INT, feedback_log_body TEXT)")
+        connection.executemany("INSERT INTO logs(ts, feedback_log_body) VALUES (?, ?)", [
+            (utc_timestamp, f"turn.id={turn_id} websocket request: "
+                            + json.dumps({"type": "response.create", **payload}))
+            for turn_id, payload in payloads
+        ])
+    trace = PriorityTraceScanner(codex_home=tmp_path, database=database).scan()
+    assert trace.available
+    assert _classify(database, trace.source_path) == {"standard": 1, "priority": 3, "unknown": 0}
+    rows = database.fetch_events()
+    assert {row["event_id"]: row["model"] for row in rows} == {
+        "fast": None, "model-only": " ", "named": "gpt-5.6-sol", "no-model": None,
+    }
+    assert _classifications(database)["model-only"] == (
+        "standard", "session_settings", "gpt-6.1-sol",
+    )
+
+    report = build_report(rows, catalog, start=None, end=None)
+    projects = build_projects_report(rows, catalog, start=None, end=None)
+    expected = {"gpt-6.1-sol": 2, "gpt-5.6-sol": 1, "unknown": 1}
+    for models in (
+        report["models"], report["daily"][0]["models"], report["hourly"][0]["models"],
+        projects["projects"][0]["models"],
+    ):
+        assert {row["key"]: row["calls"] for row in models} == expected
+    sessions = build_sessions_report(rows, catalog, {})
+    assert {model["key"] for row in sessions for model in row["model_entries"]} == set(expected)
+    assert {row["key"]: row["model_id"] for row in request_rows(rows, catalog)} == {
+        "fast": "gpt-6.1-sol", "model-only": "gpt-6.1-sol",
+        "named": "gpt-5.6-sol", "no-model": "unknown",
+    }

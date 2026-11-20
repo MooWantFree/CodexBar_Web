@@ -187,7 +187,9 @@ def test_event_snapshot_controls_fallback_instead_of_current_catalog(saved_manua
 
 
 @pytest.mark.parametrize("multiplier", [None, Decimal(3)])
-def test_current_manual_price_takes_priority_over_standard_fallback(tmp_path, monkeypatch, multiplier):
+def test_manual_api_fast_rate_cannot_price_an_unknown_subscription_rate(
+    tmp_path, monkeypatch, multiplier,
+):
     database = Database(tmp_path / "usage.sqlite3")
     monkeypatch.setattr(database, "distinct_models", lambda: [MODEL])
     remote = {"openai": {"models": {MODEL: {"cost": {
@@ -202,14 +204,9 @@ def test_current_manual_price_takes_priority_over_standard_fallback(tmp_path, mo
 
     row = request_rows([_event()], store.catalog())[0]
     assert row["api_standard_fallback"] is False
-    if multiplier is None:
-        assert row["priced_calls"] == 0
-        assert row["api_usd_known"] == 0
-        assert row["api_cost_unknown"] is True
-    else:
-        assert row["priced_calls"] == 1
-        assert row["api_usd_known"] == pytest.approx(0.002045 * 3)
-        assert row["api_cost_unknown"] is False
+    assert row["priced_calls"] == 0
+    assert row["api_usd_known"] == 0
+    assert row["api_cost_unknown"] is True
 
 
 def test_usage_report_can_disable_standard_fallback():

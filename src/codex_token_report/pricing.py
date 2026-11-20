@@ -19,6 +19,7 @@ API_FAST_MULTIPLIERS = {
     "gpt-6-astra": 2.0, "gpt-6-sol": 2.0, "gpt-6-luna": 2.0, "gpt-6.1-sol": 2.0,
 }
 FAST_PRICING_VERSION = 4
+_MODEL_DATE_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +37,9 @@ class PriceResult:
 
 
 class PriceCatalog:
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(
+        self, payload: dict[str, Any], *, subscription_fast_multipliers: dict[str, float] | None = None,
+    ) -> None:
         payload = copy.deepcopy(payload)
         # Repair the former implicit 1x default when reading old snapshots. Preserve
         # explicit user overrides and the original Standard rates/date in the snapshot.
@@ -61,6 +64,16 @@ class PriceCatalog:
         self.models = dict(payload["models"])
         self.aliases = dict(payload.get("aliases", {}))
         self.context = dict(payload["context"])
+        self._subscription_fast_multipliers = {
+            model: Decimal(str(rate)) for model, rate in (subscription_fast_multipliers or {}).items()
+        }
+
+    def subscription_fast_multiplier(self, model: str | None) -> Decimal | None:
+        key = self.normalize_model(model)
+        rate = self._subscription_fast_multipliers.get(key)
+        if rate is not None:
+            return rate
+        return self._subscription_fast_multipliers.get(_MODEL_DATE_SUFFIX.sub("", key))
 
     @classmethod
     def load_default(cls) -> PriceCatalog:
@@ -78,7 +91,7 @@ class PriceCatalog:
         raw = raw.removeprefix("openai/")
         raw = str(self.aliases.get(raw, raw))
         if raw not in self.models:
-            base = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", raw)
+            base = _MODEL_DATE_SUFFIX.sub("", raw)
             if base in self.models:
                 return base
         return raw

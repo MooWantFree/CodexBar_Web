@@ -90,7 +90,7 @@ describe('message catalogs', () => {
 
 describe('localized formatting', () => {
   it.each([
-    ['en-US', 'unknown for 2 calls', 'Fast multiplier', '2 Fast calls'],
+    ['en-US', '2 calls lack', 'subscription Fast multiplier', '2 Fast calls'],
     ['zh-TW', '有 2 次调用', 'Fast 倍率', '2 次 Fast 调用'],
     ['ja-JP', '2 回の呼び出し', 'Fast 倍率', '2 回の Fast 呼び出し'],
   ])('localizes the unknown amount explanation in %s', async (language, calls, reason, fastCalls) => {
@@ -128,7 +128,7 @@ describe('localized formatting', () => {
     expect(store.getLanguagePreference()).toBe('zh');
     expect(document.documentElement.lang).toBe('zh');
     expect(store.t("common:usageOverview")).toBe('用量总览');
-    expect(store.t("pricing:modelPriceManagement")).toBe('模型价格管理');
+    expect(store.t("pricing:modelPrices")).toBe('模型单价');
     expect(store.t("quota:currentCycleConversion")).toBe('当前周期换算');
     expect(store.t("quota:remainingAccessibleLabel", {window: '每周额度', percent: '75%'})).toBe('每周额度剩余 75%');
     expect(formatCompact(10000)).toBe('1万');
@@ -240,7 +240,7 @@ describe('language preferences', () => {
     store.setLanguagePreference('ja');
     expect(store.locale).toBe('ja');
     expect(document.documentElement.lang).toBe('ja');
-    expect(store.t('pricing:modelPriceManagement')).toBe('モデル料金の管理');
+    expect(store.t('pricing:modelPrices')).toBe('モデル単価');
     expect(formatCompact(10000)).toBe('1万');
     expect(money(10)).toBe('$10.00');
     expect(formatDateTime('2026-10-01T17:03:00Z', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'})).toBe('2026/10/02 01:03');

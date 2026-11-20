@@ -29,8 +29,8 @@ def valid_models(catalog: dict[str, Any]) -> dict[str, Any]:
     return valid
 
 
-def fetch_catalog() -> dict[str, Any]:
-    with httpx.Client(timeout=20.0, follow_redirects=True) as client, client.stream(
+def fetch_catalog(*, proxy_url: str | None = None) -> dict[str, Any]:
+    with httpx.Client(timeout=20.0, follow_redirects=True, proxy=proxy_url) as client, client.stream(
         "GET", CATALOG_URL, headers={"User-Agent": "codex-token-report"},
     ) as response:
         response.raise_for_status()

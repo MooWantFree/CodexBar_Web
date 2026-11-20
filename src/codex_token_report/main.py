@@ -26,11 +26,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, field_validator
 
+from .codex_speed import fetch_speed_multipliers
 from .config import CODEX_HOME_METADATA_KEY, Settings, load_saved_settings, validate_codex_home
 from .db import Database
 from .folder_picker import FolderPicker
 from .pricing import PriceCatalog
 from .pricing_store import PricingStore
+from .proxy import PROXY_URL_METADATA_KEY, saved_proxy_url, validate_proxy_url
 from .quota import QuotaService
 from .quota_value import build_quota_value_report
 from .quota_value_history import QuotaValueHistory
@@ -156,6 +158,10 @@ class DirectorySettingsRequest(BaseModel):
     codex_home: str
 
 
+class ProxySettingsRequest(BaseModel):
+    proxy_url: str | None
+
+
 class FolderPickerRequest(BaseModel):
     initial_path: str = ""
 
@@ -177,32 +183,39 @@ def _check_picker_origin(request: Request) -> None:
     if (
         not request.client or not _is_loopback_host(request.client.host)
         or not request.url.hostname or not _is_loopback_host(request.url.hostname)
+        or not _is_same_origin(request)
     ):
         raise HTTPException(status_code=403, detail="只能从本机页面打开文件夹选择器。")
+
+
+def _is_same_origin(request: Request) -> bool:
     origin = request.headers.get("origin")
     if origin is None:
-        return
+        return True
     try:
         source = urlsplit(origin)
         source_port = source.port or (443 if source.scheme == "https" else 80)
         target_port = request.url.port or (443 if request.url.scheme == "https" else 80)
-        same_origin = (
+        return (
             source.scheme == request.url.scheme
             and source.hostname == request.url.hostname and source_port == target_port
             and not source.username and not source.password
             and not source.path and not source.query and not source.fragment
         )
     except ValueError:
-        same_origin = False
-    if not same_origin:
-        raise HTTPException(status_code=403, detail="只能从本机页面打开文件夹选择器。")
+        return False
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     active_settings = settings or Settings.from_env()
     database = Database(active_settings.database_path)
     active_settings = load_saved_settings(active_settings, database)
-    pricing = PricingStore(database=database)
+    pricing = PricingStore(
+        database=database,
+        fetch_speed_multipliers=lambda: fetch_speed_multipliers(
+            proxy_url=saved_proxy_url(database),
+        ),
+    )
     value_history = QuotaValueHistory(database, pricing, active_settings.timezone)
     quota = QuotaService(
         active_settings.codex_home, database=database, timezone=active_settings.timezone,
@@ -330,7 +343,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     error = "; ".join(
                         f"{model}: {message}" for model, message in result["failed_models"].items()
                     ) or None
-                    state = "partial" if error and result["updated_models"] else "error" if error else "complete"
+                    updated = result["updated_models"] or result["speed_multipliers_updated"]
+                    state = "partial" if error and updated else "error" if error else "complete"
                 application.state.pricing_refresh_status.update(state=state, error=error)
             except asyncio.CancelledError:
                 application.state.pricing_refresh_status.update(state="cancelled", error=None)
@@ -467,7 +481,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             exists = await asyncio.to_thread(snapshot.codex_home.is_dir)
         except OSError:
             exists = False
-        return {"codex_home": str(snapshot.codex_home), "codex_home_exists": exists}
+        return {
+            "codex_home": str(snapshot.codex_home), "codex_home_exists": exists,
+            "proxy_url": await asyncio.to_thread(saved_proxy_url, database),
+        }
+
+    @app.put("/api/settings/proxy")
+    async def update_proxy(payload: ProxySettingsRequest, request: Request) -> dict:
+        if not _is_same_origin(request):
+            raise HTTPException(status_code=403, detail="只能从当前页面修改代理设置。")
+        try:
+            proxy_url = validate_proxy_url(payload.proxy_url)
+            await asyncio.to_thread(database.set_metadata, PROXY_URL_METADATA_KEY, proxy_url or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise HTTPException(status_code=503, detail="保存代理设置失败，请稍后重试。") from exc
+        return {"proxy_url": proxy_url}
 
     @app.post("/api/settings/select-folder")
     async def select_folder(payload: FolderPickerRequest, request: Request) -> dict:

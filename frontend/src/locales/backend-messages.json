@@ -1,5 +1,8 @@
 {
   "exact": {
+    "请输入有效的 HTTP 或 HTTPS 代理地址，例如 http://127.0.0.1:7890。": "settings:proxyInvalidAddress",
+    "保存代理设置失败，请稍后重试。": "settings:proxySaveFailed",
+    "只能从当前页面修改代理设置。": "settings:proxySaveFromSettings",
     "Codex 目录不能为空。": "system:theCodexDirectoryCannotBeEmpty",
     "Codex 目录不存在，请选择已有目录。": "system:theCodexDirectoryDoesNotExistChoose",
     "Codex 路径必须是目录。": "system:theCodexPathMustBeADirectory",
@@ -36,7 +39,7 @@
     "无法确定当前周期起点，暂不计算金额。": "system:theCurrentCycleStartCannotBeDetermined",
     "缺少有效的额度快照时间，请刷新额度后计算。": "system:aValidQuotaSnapshotTimeIsMissing",
     "当前账号未返回可计算的额度窗口。": "system:theCurrentAccountReturnedNoQuotaWindows",
-    "API 等价金额按本机日志估算；日志缺少账号标识，无法核对当前账号归属。不同窗口的统计范围可能重叠，金额请勿相加。": "system:apiEquivalentAmountsAreEstimatedFromLocal",
+    "等价金额按本地调用估算。日志缺少账号标识，窗口可能重叠，金额需分别查看。": "system:apiEquivalentAmountsAreEstimatedFromLocal",
     "此周期没有本地调用记录，已消耗额度的金额未知。": "system:thisCycleHasNoLocalRequestRecords",
     "已消耗为 0%，无法据此外推每 1% 或整窗价值。": "system:usageIs0TheValuePer1",
     "按已知金额换算；未定价调用未计入金额。": "system:convertedUsingKnownAmountsUnpricedRequestsAre",

@@ -13,7 +13,7 @@ from .db import Database
 
 _REQUEST_MARKER = "websocket request:"
 _TAGS_MARKER = "tags_json="
-_PARSER_VERSION = "3"
+_PARSER_VERSION = "4"
 _SUBMISSION_MARKER = "Submission sub=Submission {"
 _SUBMISSION_TIER = re.compile(
     r'service_tier:\s*Some\(Some\("(?P<tier>priority|fast|default|standard)"\)\)',
@@ -65,7 +65,7 @@ class PriorityTraceScanResult:
 
 
 class PriorityTraceScanner:
-    """Incrementally extracts per-turn Fast/Priority evidence from Codex trace logs."""
+    """Incrementally extracts requested models and tiers from Codex trace logs."""
 
     def __init__(self, *, codex_home: Path, database: Database) -> None:
         self.path = codex_home / "logs_2.sqlite"
@@ -121,7 +121,9 @@ class PriorityTraceScanner:
             if not isinstance(request, dict) or request.get("type") != "response.create":
                 return None
             tier = normalize_service_tier(request.get("service_tier"))
-            if tier is None:
+            raw_model = request.get("model")
+            model = raw_model.strip() if isinstance(raw_model, str) else ""
+            if tier is None and not model:
                 return None
             turn_id = (
                 cls._prefix_value("turn.id", prefix)
@@ -130,13 +132,12 @@ class PriorityTraceScanner:
             )
             if not turn_id:
                 return None
-            model = str(request.get("model") or "") or None
             return PriorityTraceTurn(
                 source_path=source_path,
                 turn_id=turn_id,
                 thread_id=cls._prefix_value("thread_id", prefix),
-                pricing_model=model,
-                requested_tier=tier,
+                pricing_model=model or None,
+                requested_tier=tier or "unknown",
                 trace_timestamp_utc=cls._utc_iso(timestamp),
                 source_row_id=row_id,
             )
@@ -225,10 +226,12 @@ class PriorityTraceScanner:
                     FROM logs
                     WHERE id > ?
                       AND feedback_log_body IS NOT NULL
-                      AND feedback_log_body LIKE '%service_tier%'
-                      AND (feedback_log_body LIKE '%websocket request:%'
-                           OR feedback_log_body LIKE '%Submission sub=Submission {%'
-                           OR feedback_log_body LIKE '%tags_json=%')
+                      AND (
+                        feedback_log_body LIKE '%websocket request:%'
+                        OR (feedback_log_body LIKE '%service_tier%'
+                            AND (feedback_log_body LIKE '%Submission sub=Submission {%'
+                                 OR feedback_log_body LIKE '%tags_json=%'))
+                      )
                     ORDER BY id
                     """,
                     (last_row_id,),

@@ -68,8 +68,9 @@ def build(local_store, reading=None, **options):
     return build_quota_value_report(reading or quota(), database, pricing, **options)
 
 
-def test_cycle_value_reuses_fast_cache_and_long_context_pricing(local_store):
+def test_cycle_value_reuses_fast_cache_and_long_context_pricing(local_store, published_fast_rates):
     database, _ = local_store
+    published_fast_rates(database, {"gpt-5.6-sol": 2})
     tokens = {"input_tokens": 1_000_000, "cached_input_tokens": 900_000, "output_tokens": 10_000}
     save(database, [event("standard", **tokens), event("fast", service_tier="priority", **tokens)])
 

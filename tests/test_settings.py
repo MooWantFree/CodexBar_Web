@@ -63,6 +63,7 @@ def test_settings_api_switches_active_services_without_scanning_or_removing_hist
 
     assert client.get("/api/settings").json() == {
         "codex_home": str(initial.codex_home), "codex_home_exists": True,
+        "proxy_url": None,
     }
     result = client.put("/api/settings", json={"codex_home": f"  {selected}  "})
     assert result.status_code == 200
@@ -133,6 +134,7 @@ def test_saved_disconnected_directory_stays_selected_without_creation(settings_a
     assert restored.state.settings.codex_home == missing
     assert TestClient(restored).get("/api/settings").json() == {
         "codex_home": str(missing), "codex_home_exists": False,
+        "proxy_url": None,
     }
     assert not missing.exists()
 
