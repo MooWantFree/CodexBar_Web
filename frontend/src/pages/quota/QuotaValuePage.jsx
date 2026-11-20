@@ -160,12 +160,17 @@ export function QuotaValuePage() {
     <section id="quotaValueHistoryPanel" className="panel quota-value-history" aria-labelledby="quotaValueHistoryTitle" aria-busy={busy || history.isFetching}>
       <div className="panel-heading"><h2 id="quotaValueHistoryTitle">{t("quota:quotaValueHistory")}</h2></div>
       <ErrorNotice error={history.error} />
-      <div className="table-wrap quota-value-history-table-wrap"><table className="quota-value-history-table"><thead><tr>{historyHeaders.map(header => <th scope="col" key={header}>{t(header)}</th>)}</tr></thead><tbody id="quotaValueHistoryTable">{historyLoading ? <UsageTableSkeleton columns={historyHeaders.length} /> : cycles.map(cycle => {
+      <div className="table-wrap quota-value-history-table-wrap"><table className="quota-value-history-table"><thead><tr>{historyHeaders.map(header => <th scope="col" key={header} className={header === "quota:fullQuotaEstimate" ? "quota-value-primary" : undefined}>{t(header)}</th>)}</tr></thead><tbody id="quotaValueHistoryTable">{historyLoading ? <UsageTableSkeleton columns={historyHeaders.length} /> : cycles.map(cycle => {
         const selected = cycle.id === selectedID;
         return <tr key={cycle.id} className={selected ? "selected" : undefined}>
           <td><strong>{quotaWindowLabel(cycle)}</strong><small>{planLabel(cycle)}</small></td>
           <td>{valueTime(cycle.cycle_start_at)}</td>
-          <td className="quota-value-primary">{percent(cycle.used_percent)}</td><td className="quota-value-primary">{valueMoney(cycle.total?.api_usd_known)}{cycle.total?.unknown_price_calls > 0 && <small className="unknown">{t("quota:knownAmountsOnly")}</small>}</td><td>{valueTime(cycle.fetched_at)}</td><td>{valueMoney(cycle.usd_per_percent)}</td><td>{valueMoney(cycle.full_quota_usd)}</td><td>{formatNumber(cycle.observation_count)}</td>
+          <td className="quota-value-primary">{percent(cycle.used_percent)}</td>
+          <td className="quota-value-primary">{valueMoney(cycle.total?.api_usd_known)}</td>
+          <td>{valueTime(cycle.fetched_at)}</td>
+          <td>{valueMoney(cycle.usd_per_percent)}</td>
+          <td className="quota-value-primary">{valueMoney(cycle.full_quota_usd)}</td>
+          <td>{formatNumber(cycle.observation_count)}</td>
           <td><button type="button" className="button ghost" disabled={busy || history.isFetching} aria-controls="quotaValueHistoryDetail" aria-expanded={selected} onClick={event => { detailTrigger.current = event.currentTarget; setSelection(selected ? null : { identity: historyIdentity, id: cycle.id }); }}>{t(selected ? "quota:hideDetails" : "quota:viewReadings")}</button></td>
         </tr>;
       })}{!historyLoading && !cycles.length && <tr><td colSpan="9" className="empty-state">{systemMessage(historyReport?.message || quota?.message) || history.error?.message || quotaError?.message || t("quota:noSavedCycles")}</td></tr>}</tbody></table></div>
@@ -177,7 +182,7 @@ export function QuotaValuePage() {
       <ErrorNotice error={detail.error} />
       {detailLoading ? <UsageSkeleton className="quota-usage-chart-skeleton" /> : detailReport && <QuotaUsageChart key={`chart:${detailIdentity}`} observations={detailReport.observations} />}
       {detailReport && <details key={`list:${detailIdentity}`} className="quota-value-reading-list"><summary>{t("quota:readingList")}</summary>
-      <div className="table-wrap quota-value-observations-wrap"><table><thead><tr>{observationHeaders.map(header => <th scope="col" key={header}>{t(header)}</th>)}</tr></thead><tbody id="quotaValueObservationTable">{detailLoading ? <UsageTableSkeleton columns={observationHeaders.length} /> : (detailReport?.observations || []).map((row, index) => <tr key={`${row.fetched_at}-${index}`}><td>{valueTime(row.fetched_at)}</td><td>{percent(row.used_percent)}</td><td>{valueMoney(row.total?.api_usd_known)}</td><td>{valueMoney(row.usd_per_percent)}</td><td>{valueMoney(row.full_quota_usd)}</td><td>{valueMoney(row.remaining_quota_usd)}</td><td className="quota-value-observation-note">{observationNotes(row) || "—"}</td></tr>)}{!detailLoading && detailReport && !detailReport.observations.length && <tr><td colSpan="7" className="empty-state">{t("quota:noSnapshotsAreAvailableForThisCycle")}</td></tr>}</tbody></table></div>
+      <div className="table-wrap quota-value-observations-wrap"><table><thead><tr>{observationHeaders.map(header => <th scope="col" key={header} className={header === "quota:fullQuotaEstimate" ? "quota-value-primary" : undefined}>{t(header)}</th>)}</tr></thead><tbody id="quotaValueObservationTable">{detailLoading ? <UsageTableSkeleton columns={observationHeaders.length} /> : (detailReport?.observations || []).map((row, index) => <tr key={`${row.fetched_at}-${index}`}><td>{valueTime(row.fetched_at)}</td><td>{percent(row.used_percent)}</td><td className="quota-value-primary">{valueMoney(row.total?.api_usd_known)}</td><td>{valueMoney(row.usd_per_percent)}</td><td className="quota-value-primary">{valueMoney(row.full_quota_usd)}</td><td>{valueMoney(row.remaining_quota_usd)}</td><td className="quota-value-observation-note">{observationNotes(row) || "—"}</td></tr>)}{!detailLoading && detailReport && !detailReport.observations.length && <tr><td colSpan="7" className="empty-state">{t("quota:noSnapshotsAreAvailableForThisCycle")}</td></tr>}</tbody></table></div>
       </details>}
     </section></>}
   </section>;

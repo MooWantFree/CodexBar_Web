@@ -1,19 +1,38 @@
+import json
+
 import pytest
 
 from codex_token_report import quota
-from codex_token_report.pricing_store import PricingStore
+from codex_token_report.codex_speed import SPEED_CACHE_KEY, SPEED_PRICING_SOURCE
 
 
 @pytest.fixture(autouse=True)
 def isolate_pricing_network(monkeypatch):
-    original = PricingStore._fetch_models
+    def disabled_catalog(**_):
+        raise ValueError("Pricing network is disabled in tests")
 
-    def mocked_fetch(self):
-        if self._fetch_models_override is None:
-            raise ValueError("Pricing network is disabled in tests")
-        return original(self)
+    monkeypatch.setattr("codex_token_report.pricing_store.fetch_catalog", disabled_catalog)
+    monkeypatch.setattr("codex_token_report.main.fetch_speed_multipliers", lambda **_: {
+        "gpt-6.1-sol": {
+            "display_name": "GPT-6.1 Sol",
+            "fast": {"included_usage": 2.5, "credits": 2.0},
+        },
+    })
 
-    monkeypatch.setattr(PricingStore, "_fetch_models", mocked_fetch)
+
+@pytest.fixture
+def published_fast_rates():
+    def install(database, rates):
+        database.set_metadata(SPEED_CACHE_KEY, json.dumps({
+            "fetched_at": "2026-11-21T00:00:00+00:00",
+            "source_url": SPEED_PRICING_SOURCE,
+            "models": {
+                model: {"fast": {"included_usage": multiplier, "credits": 2}}
+                for model, multiplier in rates.items()
+            },
+        }))
+
+    return install
 
 
 @pytest.fixture(autouse=True)

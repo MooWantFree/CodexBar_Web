@@ -1,11 +1,53 @@
 import {useEffect, useRef, useState} from 'react';
-import {useQuery} from '@tanstack/react-query';
+import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
 import {useDashboard} from '../context/DashboardContext';
-import {apiGet, apiPost} from '../lib/api';
+import {apiGet, apiPost, apiPut} from '../lib/api';
 import {t, useLanguagePreference, setLanguagePreference} from '../lib/i18n';
 import {ErrorNotice} from '../components/Shared';
 import {LoadingStatus, UsageSkeleton} from '../components/UsageSkeleton';
 import {PricingPage} from './pricing/PricingPage';
+
+function ProxySettings({settings}) {
+  const client = useQueryClient();
+  const [draft, setDraft] = useState(null);
+  const address = draft ?? settings.data?.proxy_url ?? '';
+  const save = useMutation({
+    mutationFn: proxy_url => apiPut('/api/settings/proxy', {proxy_url}),
+    onSuccess: result => {
+      client.setQueryData(['settings'], current => ({...current, proxy_url: result.proxy_url}));
+      setDraft(null);
+      return client.invalidateQueries({queryKey: ['settings']});
+    },
+  });
+  const busy = settings.isPending || save.isPending;
+  function submit(event) {
+    event.preventDefault();
+    if (!busy) save.mutate(address);
+  }
+  return <form className="settings-row" onSubmit={submit}>
+    <div className="settings-row-label">
+      <label htmlFor="proxyUrlInput">{t("settings:localProxy")}</label>
+      <p id="proxyUrlHint" className="fine-print">{t("settings:proxyAddressHint")}</p>
+    </div>
+    <div className="settings-row-value">
+      <div className="settings-control settings-control-proxy">
+        <input id="proxyUrlInput" className="settings-input" type="text" inputMode="url"
+          autoComplete="off" spellCheck="false" placeholder="http://127.0.0.1:7890"
+          value={address} disabled={busy} aria-describedby="proxyUrlHint"
+          onChange={event => { setDraft(event.target.value); save.reset(); }}/>
+        <div className="settings-control-actions">
+          <button type="submit" className="button" disabled={busy}>
+            {t(save.isPending ? "settings:savingProxy" : "settings:saveProxy")}
+          </button>
+        </div>
+      </div>
+      <p role="status" className={save.isSuccess ? "fine-print settings-message" : "sr-only"}>
+        {save.isSuccess && t("settings:proxySaved")}
+      </p>
+      <ErrorNotice error={save.error}/>
+    </div>
+  </form>;
+}
 
 export default function SettingsPage() {
   const {codexHome, saveSettings, settingsSaving, scanning, quotaRefreshing} = useDashboard();
@@ -51,29 +93,55 @@ export default function SettingsPage() {
   }
   const busy = settingsSaving || scanning || quotaRefreshing || selecting;
   const loadingDirectory = settings.isPending && !directory && !dirty;
+  const directoryMissing = settings.data?.codex_home_exists === false;
   return <><LoadingStatus loading={settings.isPending}/><section className="page settings-page" data-page="settings">
     <section className="panel settings-panel" aria-labelledby="settingsHeading">
-      <div className="panel-heading"><h2 id="settingsHeading">{t("settings:logsAndInterface")}</h2></div>
-      <form className="settings-form" onSubmit={save}>
-        <div className="settings-field">
+      <h2 id="settingsHeading">{t("settings:generalSettings")}</h2>
+      <form className="settings-row" onSubmit={save}>
+        <div className="settings-row-label">
           <label htmlFor="codexHomeInput">{t("settings:codexLogDirectory")}</label>
-          <div className="settings-directory-control">
-            <div className="settings-directory-field"><input id="codexHomeInput" type="text" autoComplete="off" spellCheck="false" value={directory} disabled={busy || loadingDirectory} aria-describedby="codexHomeHint" onChange={event => { setDirectory(event.target.value); setDirty(true); setError(null); setSaved(false); }} />
-              {loadingDirectory && <UsageSkeleton className="usage-settings-directory"/>}</div>
-            <button type="button" className="button" disabled={busy || loadingDirectory} onClick={selectFolder}>{t(selecting ? "settings:choosing" : "settings:chooseFolder")}{selecting && <UsageSkeleton className="usage-inline-skeleton"/>}</button>
-          </div>
-          <p id="codexHomeHint" className="fine-print">{t("settings:directoryRequirements")}</p>
-          {settings.data?.codex_home_exists === false && <p className="fine-print unknown">{t("settings:directoryNotFound")}</p>}
-          {settings.isPending && <UsageSkeleton className="usage-line-skeleton"/>}
         </div>
-        <div className="settings-actions"><button type="submit" className="button primary" disabled={busy || loadingDirectory}>{t(settingsSaving ? "settings:savingAndScanning" : "settings:saveAndScan")}{settingsSaving && <UsageSkeleton className="usage-inline-skeleton"/>}</button><span role="status" className="fine-print">{saved && t("settings:logDirectorySaved")}</span></div>
-        <ErrorNotice error={error || settings.error} />
+        <div className="settings-row-value">
+          <div className="settings-control settings-control-directory">
+            <div className="settings-input-wrap">
+              <input id="codexHomeInput" className="settings-input" type="text" autoComplete="off"
+                spellCheck="false" value={directory} disabled={busy || loadingDirectory}
+                aria-describedby={directoryMissing ? "codexHomeHint" : undefined}
+                onChange={event => { setDirectory(event.target.value); setDirty(true); setError(null); setSaved(false); }}/>
+              {loadingDirectory && <UsageSkeleton className="usage-settings-directory"/>}
+            </div>
+            <div className="settings-control-actions">
+              <button type="button" className="button" disabled={busy || loadingDirectory} onClick={selectFolder}>
+                {t(selecting ? "settings:choosing" : "settings:chooseFolder")}
+              </button>
+              <button type="submit" className="button primary" disabled={busy || loadingDirectory}>
+                {t(settingsSaving ? "settings:savingAndScanning" : "settings:saveAndScan")}
+              </button>
+            </div>
+          </div>
+          {directoryMissing && <p id="codexHomeHint" className="fine-print unknown settings-message">
+            {t("settings:directoryNotFound")}
+          </p>}
+          <p role="status" className={saved ? "fine-print settings-message" : "sr-only"}>
+            {saved && t("settings:logDirectorySaved")}
+          </p>
+          <ErrorNotice error={error || settings.error}/>
+        </div>
       </form>
-      <div className="settings-field settings-language">
-        <label htmlFor="languageSelect">{t("settings:interfaceLanguage")}</label>
-        <select id="languageSelect" value={language} onChange={event => setLanguagePreference(event.target.value)}>
-          <option value="auto">{t("settings:followBrowser")}</option><option value="en">{t('settings:english')}</option><option value="ja">{t('settings:japanese')}</option><option value="zh">{t('settings:chinese')}</option>
-        </select>
+      <ProxySettings settings={settings}/>
+      <div className="settings-row">
+        <div className="settings-row-label">
+          <label htmlFor="languageSelect">{t("settings:interfaceLanguage")}</label>
+        </div>
+        <div className="settings-row-value">
+          <select id="languageSelect" className="settings-input settings-language" value={language}
+            onChange={event => setLanguagePreference(event.target.value)}>
+            <option value="auto">{t("settings:followBrowser")}</option>
+            <option value="en">{t('settings:english')}</option>
+            <option value="ja">{t('settings:japanese')}</option>
+            <option value="zh">{t('settings:chinese')}</option>
+          </select>
+        </div>
       </div>
     </section>
     <PricingPage />

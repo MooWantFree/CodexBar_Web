@@ -10,6 +10,14 @@ from zoneinfo import ZoneInfo
 from .pricing import PriceCatalog, PriceResult
 
 
+def _report_model(event: dict[str, Any]) -> str | None:
+    model = event.get("model")
+    if model and model.strip():
+        return model
+    # For a blank usage model, the pricing model comes from the matched request.
+    return (event.get("pricing_model") or "").strip() or None
+
+
 def _empty_bucket(key: str) -> dict[str, Any]:
     return {
         "key": key,
@@ -71,18 +79,23 @@ def _add_event(
     reasoning = int(event["reasoning_output_tokens"])
     tokens = input_tokens + output
     long_context = int(result.is_long_context)
+    base_usd = result.standard_api_usd
+    # Price modes select the base rates. Apply the published subscription Fast
+    # multiplier to both current and historical requests.
+    multiplier = (
+        catalog.subscription_fast_multiplier(pricing_model)
+        if service_tier == "priority" else Decimal(1)
+    )
+    equivalent_usd = None
+    surcharge = Decimal(0)
+    if base_usd is not None and multiplier is not None:
+        equivalent_usd = base_usd * multiplier
+        surcharge = equivalent_usd - base_usd
     fallback = (
         fast_standard_fallback
-        and result.api_usd is None
-        and service_tier == "priority"
-        and result.api_tier_multiplier is None
-        and result.standard_api_usd is not None
+        and multiplier is None
+        and base_usd is not None
         and event_catalog.can_estimate_fast_from_standard(pricing_model)
-    )
-    surcharge = (
-        result.api_usd - (
-            result.standard_api_usd if result.standard_api_usd is not None else result.api_usd
-        ) if result.api_usd is not None else Decimal(0)
     )
     standard_credits = result.standard_codex_credits or Decimal(0)
     # Normalize and evaluate a request once, while retaining event-order Decimal
@@ -114,13 +127,14 @@ def _add_event(
             bucket["standard_calls"] += 1
         else:
             bucket["unknown_tier_calls"] += 1
-        if result.standard_api_usd is not None:
-            bucket["standard_api_usd_known"] += result.standard_api_usd
-        if service_tier == "priority" and result.api_usd is None:
+        if base_usd is not None:
+            bucket["standard_api_usd_known"] += base_usd
+        if service_tier == "priority" and equivalent_usd is None:
             bucket["unknown_fast_price_calls"] += 1
-        if result.api_usd is not None:
+        if equivalent_usd is not None:
             bucket["priced_calls"] += 1
-            bucket["api_usd_known"] += result.api_usd
+            # Preserve the report field used by clients and CSV exports.
+            bucket["api_usd_known"] += equivalent_usd
             bucket["fast_surcharge_usd"] += surcharge
         else:
             bucket["unpriced_tokens"] += tokens
@@ -128,9 +142,9 @@ def _add_event(
                 # Count a displayable Standard base without claiming the Fast rate
                 # is known, adding a surcharge, or increasing price coverage.
                 bucket["priced_calls"] += 1
-                bucket["api_usd_known"] += result.standard_api_usd
+                bucket["api_usd_known"] += base_usd
                 bucket["fast_standard_fallback_calls"] += 1
-                bucket["fast_standard_fallback_usd"] += result.standard_api_usd
+                bucket["fast_standard_fallback_usd"] += base_usd
         if result.codex_credits is not None:
             bucket["credit_priced_calls"] += 1
             bucket["credits_known"] += result.codex_credits
@@ -185,18 +199,17 @@ def build_report(
 
     for event in events:
         date_key = str(event["local_date"])
-        model_key = str(event.get("model") or "unknown")
+        model = _report_model(event)
+        model_key = model or "unknown"
         if not daily[date_key]:
             daily[date_key] = _empty_bucket(date_key)
         if not models[model_key]:
             models[model_key] = _empty_bucket(model_key)
-            models[model_key]["display_name"] = catalog.display_name(event.get("model"))
+            models[model_key]["display_name"] = catalog.display_name(model)
         if model_key not in daily_models[date_key]:
             daily_models[date_key][model_key] = _empty_bucket(model_key)
             daily_models[date_key][model_key]["model"] = model_key
-            daily_models[date_key][model_key]["display_name"] = catalog.display_name(
-                event.get("model")
-            )
+            daily_models[date_key][model_key]["display_name"] = catalog.display_name(model)
         buckets = (daily[date_key], models[model_key], daily_models[date_key][model_key])
         if event.get("timestamp_utc"):
             stamp = datetime.fromisoformat(event["timestamp_utc"]).astimezone(ZoneInfo(timezone))
@@ -208,7 +221,7 @@ def build_report(
             if model_key not in hourly_models[hour_key]:
                 hourly_models[hour_key][model_key] = _empty_bucket(model_key)
                 hourly_models[hour_key][model_key]["model"] = model_key
-                hourly_models[hour_key][model_key]["display_name"] = catalog.display_name(model_key)
+                hourly_models[hour_key][model_key]["display_name"] = catalog.display_name(model)
             buckets += (hourly[hour_key], hourly_models[hour_key][model_key])
         _add_event(total, event, catalog, fast_standard_fallback=fast_standard_fallback,
                    additional_buckets=buckets)
@@ -242,7 +255,7 @@ def build_report(
         "notes": [
             "cached input 已包含在 input tokens 中。",
             "Fast 请求由 logs_2.sqlite 中 response.create/Submission 的 priority 证据按 turn_id 关联。",
-            "API 等价金额逐请求应用 Standard/Fast 与长上下文倍率，不是订阅最终账单。",
+            "等价金额是基础美元单价与订阅 Fast 倍率的估算，按调用汇总。",
             "无法确认服务档位的请求按 Standard 基础价估算，并单独显示档位覆盖率。",
             "工具调用、套餐抵扣、合同折扣和区域处理倍率不在金额中。",
         ],
@@ -270,13 +283,14 @@ def build_projects_report(
         if project_key not in projects:
             projects[project_key] = _empty_bucket(project_key)
             projects[project_key].update({"display_name": display_name, "path": path})
-        model_key = str(event.get("model") or "unknown")
+        model = _report_model(event)
+        model_key = model or "unknown"
         if model_key not in project_models[project_key]:
             project_models[project_key][model_key] = _empty_bucket(model_key)
             project_models[project_key][model_key].update(
                 {
                     "model": model_key,
-                    "display_name": catalog.display_name(event.get("model")),
+                    "display_name": catalog.display_name(model),
                 }
             )
         result = _add_event(projects[project_key], event, catalog)
@@ -353,8 +367,9 @@ def _add_session_event(
 ) -> PriceResult:
     result = _add_event(bucket, event, catalog, result=result)
     project_key, project_name, project_path = _project_fields(event)
-    model_key = str(event.get("model") or "unknown")
-    model_name = catalog.display_name(event.get("model"))
+    model = _report_model(event)
+    model_key = model or "unknown"
+    model_name = catalog.display_name(model)
     bucket["projects"].add(project_name)
     bucket["models"].add(model_name)
     bucket["project_entries"][project_key] = {
@@ -477,11 +492,12 @@ def request_rows(events: list[dict], catalog: PriceCatalog) -> list[dict]:
         bucket = _empty_bucket(event["event_id"])
         _add_event(bucket, event, catalog)
         serialized = _serialize_bucket(bucket)
+        model = _report_model(event)
         rows.append({**serialized, "timestamp": event["timestamp_utc"],
                      "api_standard_fallback": bool(bucket["fast_standard_fallback_calls"]),
                      "api_cost_unknown": bool(serialized["unknown_price_calls"]),
-                     "model": catalog.display_name(event.get("model")),
-                     "model_id": str(event.get("model") or "unknown"),
+                     "model": catalog.display_name(model),
+                     "model_id": model or "unknown",
                      "service_tier": event.get("service_tier") or "unknown",
                      "price_snapshot": event.get("price_snapshot")})
     return rows

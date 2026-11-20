@@ -1,6 +1,6 @@
 {
   "anExactRangeRequiresTwoResetTimes": "An exact range requires two reset times and their corresponding dates.",
-  "apiEquivalentAmountsAreEstimatedFromLocal": "API-equivalent amounts are estimated from local logs, which lack account identifiers and cannot be verified against the current account. Window ranges may overlap; do not add their amounts together.",
+  "apiEquivalentAmountsAreEstimatedFromLocal": "Equivalent amounts are estimated from local calls. Logs lack account identifiers. Windows may overlap, so view their amounts separately.",
   "apiKeyBedrockAuthenticationIsInUse": "API Key / Bedrock authentication is in use; subscription quota is unavailable.",
   "aValidQuotaSnapshotResetTimeOr": "A valid quota snapshot, reset time, or window duration is missing; the reporting range cannot be determined.",
   "aValidQuotaSnapshotTimeIsMissing": "A valid quota snapshot time is missing. Refresh quota before calculating.",

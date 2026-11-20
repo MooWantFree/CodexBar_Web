@@ -114,6 +114,21 @@ def test_zero_usage_rolling_timer_and_skipped_cycles_do_not_invent_history(
     assert history.observe("first", reading(now + WEEK, 10), now) == []
 
 
+@pytest.mark.parametrize("following_usage", [0, 1])
+def test_rolling_deadline_after_usage_does_not_confirm_early_reset(
+    history: QuotaHistory, following_usage: float,
+) -> None:
+    start = stamp("2026-10-15T10:43:51+00:00")
+    history.observe("alice", reading(start + 2 * 24 * 3600, 5), start - 300)
+    assert history.observe("alice", reading(start + WEEK, 0), start) == []
+    assert history.observe("alice", reading(start + WEEK + 67, following_usage), start + 67) == []
+
+    # A fixed boundary can still be confirmed even when the window remains unused.
+    events = history.observe("alice", reading(start + WEEK + 67, following_usage), start + 134)
+    assert [event["method"] for event in events] == ["early"]
+    assert events[0]["reset_at"] == "2026-10-15T10:44:58+00:00"
+
+
 def test_changed_duration_cannot_reuse_a_baseline_when_it_changes_back(
     history: QuotaHistory,
 ) -> None:

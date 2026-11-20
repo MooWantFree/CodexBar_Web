@@ -114,6 +114,7 @@ def build_quota_value_report(
             "status": "unavailable",
             "message": None,
             "total": None,
+            "fast_multiplier_basis": "subscription",
             "usd_per_percent": None,
             "full_quota_usd": None,
             "remaining_quota_usd": None,
@@ -157,8 +158,7 @@ def build_quota_value_report(
         report.update(status="unavailable", message="当前账号未返回可计算的额度窗口。")
         return report
     report["message"] = (
-        "API 等价金额按本机日志估算；日志缺少账号标识，无法核对当前账号归属。"
-        "不同窗口的统计范围可能重叠，金额请勿相加。"
+        "等价金额按本地调用估算。日志缺少账号标识，窗口可能重叠，金额需分别查看。"
     )
     if not eligible:
         return report

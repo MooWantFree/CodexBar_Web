@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DashboardProvider } from "../context/DashboardContext";
@@ -290,6 +290,39 @@ describe("quota controls", () => {
     expect(() => validatePriceValues("model-a", { ...fields, api_fast_multiplier: "Infinity" })).toThrow(/empty or a nonnegative number/);
   });
 
+  it("shows the two usage multiplier types and a scheduled Ultrafast Credits rate", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-21T00:00:00Z"));
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      models: [],
+      speed_multipliers: {
+        source_url: "https://learn.chatgpt.com/docs/pricing#speed-multipliers",
+        models: {
+          "gpt-6.1-terra": {
+            display_name: "GPT-6.1 Terra",
+            fast: { included_usage: 2.5, credits: 2 },
+          },
+          "gpt-6.2-sol": {
+            display_name: "GPT-6.2 Sol",
+            fast: { included_usage: 2, credits: 2 },
+            ultrafast: {
+              included_usage: 6, credits: 3,
+              credits_change: { multiplier: 6, effective_at: "2027-03-01T08:00:00Z" },
+            },
+          },
+        },
+      },
+    })));
+    mount(<PricingPage />, liveQuota, "/pricing");
+    fireEvent.click(screen.getByRole("tab", { name: "Usage multipliers" }));
+    const table = within(await screen.findByRole("table", { name: "Usage multipliers" }));
+    expect(table.getByRole("columnheader", { name: "Fast · Included usage" })).toBeTruthy();
+    expect(table.getByRole("columnheader", { name: "Ultrafast · Credits" })).toBeTruthy();
+    const terra = within(table.getByRole("row", { name: /GPT-6.1 Terra/ }));
+    expect(terra.getAllByRole("cell").map(cell => cell.textContent)).toEqual(["2.5×", "2×", "Unavailable"]);
+    const sol = within(table.getByRole("row", { name: /GPT-6.2 Sol/ }));
+    expect(sol.getAllByRole("cell")[3].textContent).toMatch(/^3×6× from /);
+  });
+
   it("writes pricing overrides with PUT and restores them with DELETE", async () => {
     const item = { model: "model-a", display_name: "用户模型名", official: true, override: { input: 1 }, effective: { input: 1, cached_input: 0.5, cache_write: null, output: 4, api_fast_multiplier: 2 } };
     const writes = [];
@@ -300,7 +333,16 @@ describe("quota controls", () => {
     }));
     mount(<PricingPage />, liveQuota, "/pricing");
     await screen.findByText("用户模型名");
-    fireEvent.change(screen.getByLabelText("model-a Input"), { target: { value: "3.25" } });
+    const input = screen.getByLabelText("model-a Input");
+    fireEvent.change(input, { target: { value: "3.25" } });
+    const priceTab = screen.getByRole("tab", { name: "Model prices" });
+    const multiplierTab = screen.getByRole("tab", { name: "Usage multipliers" });
+    fireEvent.keyDown(priceTab, { key: "ArrowRight" });
+    expect(multiplierTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(multiplierTab);
+    fireEvent.keyDown(multiplierTab, { key: "Home" });
+    expect(document.activeElement).toBe(priceTab);
+    expect(input.value).toBe("3.25");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes[0]?.method).toBe("PUT"));
     expect(writes[0].body.input).toBe(3.25);

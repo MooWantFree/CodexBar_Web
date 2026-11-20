@@ -173,7 +173,7 @@ def test_cli_refreshes_authentication_once_and_preserves_identified_account(tmp_
                 raise QuotaError("需要重新认证", code="authentication")
             raise QuotaError("网络错误", code="rpc_error")
 
-    monkeypatch.setattr("codex_token_report.quota.CodexRPC", lambda _: RPC())
+    monkeypatch.setattr("codex_token_report.quota.CodexRPC", lambda _, **kwargs: RPC())
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data"))
     result = app.state.quota.read()
     assert result["status"] == "unavailable" and result["history_mode"] == "verified"
@@ -200,7 +200,7 @@ def test_one_refresh_budget_is_shared_by_account_and_quota_requests(tmp_path, mo
                 return {"account": {"type": "chatgpt", "email": "private@example.com"}}
             raise QuotaError("需要认证", code="authentication")
 
-    monkeypatch.setattr("codex_token_report.quota.CodexRPC", lambda _: RPC())
+    monkeypatch.setattr("codex_token_report.quota.CodexRPC", lambda _, **kwargs: RPC())
     app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data"))
     result = app.state.quota.read()
     assert result["history_mode"] == "verified" and result["status"] == "unavailable"

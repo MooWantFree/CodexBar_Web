@@ -6,7 +6,7 @@ import {setLanguagePreference} from '../lib/i18n';
 afterEach(cleanup);
 beforeEach(() => setLanguagePreference('en'));
 
-describe('unknown OpenAI Fast rates', () => {
+describe('unknown subscription Fast multipliers', () => {
   it('shows the Standard estimate in yellow and explains the missing surcharge', () => {
     const row = {api_usd_known: 12.345, priced_calls: 2, unknown_price_calls: 2,
       unknown_fast_price_calls: 2, fast_standard_fallback_calls: 2};
@@ -15,7 +15,7 @@ describe('unknown OpenAI Fast rates', () => {
     expect(amount.textContent).toBe('$12.35');
     expect(amount.classList.contains('unknown-cost')).toBe(true);
     expect(amount.title).toContain('2 Fast calls are temporarily estimated at Standard rates');
-    expect(amount.title).toContain('unknown Fast surcharge is not included');
+    expect(amount.title).toContain('subscription Fast multipliers');
     expect(amount.textContent).not.toContain('Unknown');
   });
 

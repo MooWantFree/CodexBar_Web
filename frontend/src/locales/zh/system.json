@@ -1,6 +1,6 @@
 {
   "anExactRangeRequiresTwoResetTimes": "精确范围需要两个重置时刻及对应日期",
-  "apiEquivalentAmountsAreEstimatedFromLocal": "API 等价金额按本机日志估算；日志缺少账号标识，无法核对当前账号归属。不同窗口的统计范围可能重叠，金额请勿相加。",
+  "apiEquivalentAmountsAreEstimatedFromLocal": "等价金额按本地调用估算。日志缺少账号标识，窗口可能重叠，金额需分别查看。",
   "apiKeyBedrockAuthenticationIsInUse": "当前使用 API Key / Bedrock，无法读取订阅额度。",
   "aValidQuotaSnapshotResetTimeOr": "缺少有效的额度快照、重置时间或窗口长度，无法确定统计范围。",
   "aValidQuotaSnapshotTimeIsMissing": "缺少有效的额度快照时间，请刷新额度后计算。",

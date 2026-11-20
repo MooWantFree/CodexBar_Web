@@ -45,6 +45,11 @@ function mockSettingsApis({ failSave = false, failScan = false, deferSave = fals
     const body = options.body && JSON.parse(options.body);
     requests.push({ path, method, body });
     if (path === "/api/settings" && method === "GET") return response(settings);
+    if (path === "/api/settings/proxy" && method === "PUT") {
+      const proxy_url = body.proxy_url || null;
+      settings = {...settings, proxy_url};
+      return response({proxy_url});
+    }
     if (path === "/api/settings/select-folder" && method === "POST") {
       if (failPicker) return response({ detail: "无法打开系统文件夹选择器，请手工填写目录。" }, 503);
       const selected = response({ path: pickerPath });
@@ -71,7 +76,7 @@ function mockSettingsApis({ failSave = false, failScan = false, deferSave = fals
 }
 
 async function ready() {
-  await screen.findByRole("heading", { name: "Model price management" });
+  await screen.findByRole("heading", { name: "Pricing" });
   await screen.findByText("Existing model");
   await waitFor(() => expect(screen.getByRole("button", { name: "Save and scan" }).disabled).toBe(false));
 }
@@ -87,6 +92,24 @@ beforeEach(() => {
 });
 
 describe("settings navigation and language", () => {
+  it("saves and clears the proxy independently of scanning the log directory", async () => {
+    const {requests} = mockSettingsApis();
+    mount();
+    await ready();
+    const field = screen.getByLabelText("Local proxy");
+    fireEvent.change(field, {target: {value: "http://127.0.0.1:7890"}});
+    fireEvent.click(screen.getByRole("button", {name: "Save proxy"}));
+    await screen.findByText("Proxy setting saved.");
+    expect(field.value).toBe("http://127.0.0.1:7890");
+    fireEvent.change(field, {target: {value: ""}});
+    fireEvent.click(screen.getByRole("button", {name: "Save proxy"}));
+    await screen.findByText("Proxy setting saved.");
+    expect(requests.filter(request => request.method !== "GET")).toEqual([
+      {path: "/api/settings/proxy", method: "PUT", body: {proxy_url: "http://127.0.0.1:7890"}},
+      {path: "/api/settings/proxy", method: "PUT", body: {proxy_url: ""}},
+    ]);
+  });
+
   it("switches to Chinese immediately, keeps the draft, and follows a Chinese browser in Auto mode", async () => {
     mockSettingsApis();
     mount();
@@ -97,7 +120,7 @@ describe("settings navigation and language", () => {
     expect(screen.getByRole('option', {name: '中文 (Chinese)'}).value).toBe('zh');
     fireEvent.change(language, {target: {value: 'zh'}});
     expect(screen.getByRole('heading', {level: 1, name: '设置'})).toBeTruthy();
-    expect(screen.getByRole('heading', {name: '模型价格管理'})).toBeTruthy();
+    expect(screen.getByRole('tab', {name: '模型单价'})).toBeTruthy();
     expect(screen.getByRole('button', {name: '刷新价格'})).toBeTruthy();
     expect(screen.getByRole('button', {name: '选择文件夹'})).toBeTruthy();
     expect(screen.getByLabelText('Codex 日志目录').value).toBe(draft);

@@ -169,7 +169,9 @@ def test_provider_qualified_event_does_not_borrow_openai_first_known_price(prici
     assert after["price_snapshot"] == before[0]["price_snapshot"]
 
 
-def test_first_known_manual_unknown_fast_override_is_preserved_after_official_price_arrives(pricing_case):
+def test_historical_base_override_is_revalued_when_subscription_rate_arrives(
+    pricing_case, published_fast_rates,
+):
     database, store, remote, clock = pricing_case
     model = "gpt-6-sol"
     insert_event(database, model=model, tier="priority")
@@ -198,12 +200,17 @@ def test_first_known_manual_unknown_fast_override_is_preserved_after_official_pr
     store.refresh(now=clock["now"])
     assert store.delete_override(model) is True
     assert store.catalog().models[model]["api_fast_multiplier"] == 2
+    published_fast_rates(database, {model: 2.5})
     snapshot = prepare(database, store)
     assert snapshot[0]["price_snapshot"] == manual[0]["price_snapshot"]
     assert snapshot[0]["_price_catalog"].models[model]["api_fast_multiplier"] is None
-    assert total(store, snapshot)["api_usd_known"] == 0
-    assert total(store, snapshot)["fast_standard_fallback_calls"] == 0
-    assert total(store, prepare(database, store, mode="current"))["api_usd_known"] == pytest.approx(0.00234)
+    history = total(store, snapshot)
+    assert history["api_usd_known"] == pytest.approx(0.00039 * 2.5)
+    assert history["fast_surcharge_usd"] == pytest.approx(0.00039 * 1.5)
+    assert history["fast_standard_fallback_calls"] == 0
+    latest = total(store, prepare(database, store, mode="current"))
+    assert latest["api_usd_known"] == pytest.approx(0.00117 * 2.5)
+    assert latest["fast_surcharge_usd"] == pytest.approx(0.00117 * 1.5)
     assert pinned_data(database) == original
 
 
