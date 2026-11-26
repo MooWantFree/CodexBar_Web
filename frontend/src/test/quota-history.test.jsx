@@ -48,6 +48,22 @@ beforeEach(() => {
 });
 
 describe("quota saved history", () => {
+  it.each([
+    [true, "Included usage available"],
+    [false, "Included usage restricted"],
+    [null, "Included usage status unknown"],
+  ])("shows the ordinary usage state (%s) on the percentage and progress", (allowed, label) => {
+    mount(<QuotaSidebar />, {
+      ...liveQuota, ordinary_usage_allowed: allowed,
+      windows: [{ ...liveQuota.windows[0], window_minutes: 10080 }],
+    });
+    expect(screen.getByText("Weekly quota")).toBeTruthy();
+    expect(screen.getByText("75%").title).toBe(label);
+    const progress = screen.getByRole("progressbar", { name: "Weekly quota remaining 75%" });
+    expect(progress.title).toBe(label);
+    expect(screen.queryByText(label)).toBeNull();
+  });
+
   it("explains a workspace block even if the server does not include a percentage", () => {
     mount(<QuotaSidebar />, { ...liveQuota, windows: [], rate_limit_reached_types: [
       "workspace_owner_credits_depleted", "workspace_member_credits_depleted",

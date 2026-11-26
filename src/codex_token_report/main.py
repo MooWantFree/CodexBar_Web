@@ -231,7 +231,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     value_history = QuotaValueHistory(database, pricing, active_settings.timezone)
     quota = QuotaService(
         active_settings.codex_home, database=database, timezone=active_settings.timezone,
-        value_history=value_history,
+        value_history=value_history, reuse_rpc=True,
     )
     scanner = SessionScanner(
         codex_home=active_settings.codex_home,
@@ -316,7 +316,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "error": None,
             }
             try:
-                result = await run_worker(scanner.scan)
+                operation = scanner.scan if watched_scanner is None else partial(
+                    scanner.scan, incremental_tiers=True,
+                )
+                result = await run_worker(operation)
             except Exception as exc:
                 application.state.scan_status = {
                     **application.state.scan_status,
@@ -473,6 +476,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
             with suppress(asyncio.CancelledError):
                 await asyncio.gather(*tasks, return_exceptions=True)
+            async with switch_quota_directory():
+                await run_worker(quota.close)
 
     app = FastAPI(title="Codex Token Report", version="0.5.0", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=package_dir / "static"), name="static")
@@ -607,18 +612,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 new_quota = await asyncio.to_thread(
                     QuotaService, path, database=database, timezone=updated.timezone,
-                    value_history=value_history,
+                    value_history=value_history, reuse_rpc=True,
                 )
                 await asyncio.to_thread(database.set_metadata, CODEX_HOME_METADATA_KEY, str(path))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except (sqlite3.Error, OSError) as exc:
                 raise HTTPException(status_code=503, detail="保存 Codex 目录失败，请稍后重试。") from exc
+            old_quota = quota
             active_settings, scanner, quota = updated, new_scanner, new_quota
             log_directory_changed.set()
             app.state.settings = active_settings
             app.state.scanner = scanner
             app.state.quota = quota
+            await run_worker(old_quota.close)
             return {"codex_home": str(path), "codex_home_exists": True, "ui_config": ui_config()}
 
     @app.get("/", response_class=HTMLResponse)

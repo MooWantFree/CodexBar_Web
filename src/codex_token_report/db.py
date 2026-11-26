@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS metadata (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tier_classification_pending (
+    event_id TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS priority_turns (
     source_path TEXT NOT NULL,
     turn_id TEXT NOT NULL,
@@ -263,6 +267,10 @@ class Database:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_usage_report_tier "
             "ON usage_events(service_tier, event_id, timestamp_utc)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_unclassified_time ON usage_events(timestamp_utc) "
+            "WHERE tier_source IS NULL AND turn_id IS NOT NULL AND turn_id != ''"
         )
 
     @staticmethod
@@ -630,6 +638,10 @@ class Database:
             AND (? != 'token_count_fallback' OR reason != 'superseded_fallback')""",
             [(event["event_id"], event["source_kind"]) for event in event_list],
         )
+        connection.executemany(
+            "INSERT OR IGNORE INTO tier_classification_pending(event_id) VALUES (?)",
+            [(event["event_id"],) for event in event_list],
+        )
 
     @staticmethod
     def _save_file_state(
@@ -894,8 +906,17 @@ class Database:
                 """,
                 reversed(model_requests),
             )
+            if reset:
+                connection.execute("DELETE FROM metadata WHERE key = 'tier_classification_source'")
+            else:
+                # A newly parsed trace can correct any older request in the turn.
+                connection.executemany(
+                    """INSERT OR IGNORE INTO tier_classification_pending(event_id)
+                    SELECT event_id FROM usage_events WHERE turn_id = ?""",
+                    [(turn["turn_id"],) for turn in tier_requests + model_requests],
+                )
             if coverage_start_utc and coverage_end_utc:
-                connection.execute(
+                inserted = connection.execute(
                     """
                     INSERT OR IGNORE INTO trace_coverage (
                         source_path, source_identity, coverage_start_utc,
@@ -909,7 +930,17 @@ class Database:
                         coverage_end_utc,
                         scanned_at,
                     ),
-                )
+                ).rowcount
+                if inserted and not reset:
+                    # Extra coverage changes absence-based evidence only for
+                    # previously unclassified calls with a valid turn ID.
+                    connection.execute(
+                        """INSERT OR IGNORE INTO tier_classification_pending(event_id)
+                        SELECT event_id FROM usage_events
+                        WHERE tier_source IS NULL AND turn_id IS NOT NULL AND turn_id != ''
+                          AND timestamp_utc BETWEEN ? AND ?""",
+                        (coverage_start_utc, coverage_end_utc),
+                    )
             connection.execute(
                 """
                 INSERT INTO trace_state (
@@ -939,14 +970,23 @@ class Database:
         source_path: str,
         coverage_start_utc: str | None,
         coverage_end_utc: str | None,
+        incremental: bool = False,
     ) -> dict[str, int]:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            # Recompute historical evidence so late traces and source changes
-            # still apply. Materialize once, then update only changed final values
-            # to avoid repeatedly rewriting every event and its report indexes.
+            previous = connection.execute(
+                "SELECT value FROM metadata WHERE key = 'tier_classification_source'"
+            ).fetchone()
+            event_source = "usage_events AS event"
+            if incremental and previous and previous["value"] == source_path:
+                # Put the worklist first even when SQLite has no statistics for
+                # its size. Persist it alongside each write so retries are safe.
+                event_source = (
+                    "tier_classification_pending AS pending CROSS JOIN usage_events AS event "
+                    "ON event.event_id = pending.event_id"
+                )
             connection.execute(
-                """
+                f"""
                 WITH evidence AS MATERIALIZED (
                     SELECT
                         event.event_id,
@@ -966,7 +1006,7 @@ class Database:
                                 ) THEN 1
                             ELSE 0
                         END AS evidence_level
-                    FROM usage_events AS event
+                    FROM {event_source}
                     LEFT JOIN priority_turns AS trace
                       ON trace.source_path = ?
                      AND trace.turn_id = event.turn_id
@@ -1002,6 +1042,13 @@ class Database:
                        OR event.pricing_model IS NOT target.new_model)
                 """,
                 (source_path, source_path),
+            )
+            connection.execute("DELETE FROM tier_classification_pending")
+            connection.execute(
+                """INSERT INTO metadata(key, value) VALUES ('tier_classification_source', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                WHERE metadata.value IS NOT excluded.value""",
+                (source_path,),
             )
             rows = connection.execute(
                 """

@@ -13,7 +13,9 @@ import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import suppress
+import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -106,7 +108,7 @@ class CodexRPC:
         self.codex_home = codex_home
         self.timeout = timeout
         self.proxy_url = proxy_url
-        self.messages: queue.Queue[str | None] = queue.Queue()
+        self.messages: queue.Queue[dict | None] = queue.Queue()
         self.request_id = 0
 
     def __enter__(self) -> Self:
@@ -116,7 +118,7 @@ class CodexRPC:
             env = proxy_environment(env, self.proxy_url)
             # System and PAC routes can take precedence over the environment.
             options.extend(("-c", "features.respect_system_proxy=false"))
-        self.deadline = time.monotonic() + self.timeout
+        self.begin_read()
         try:
             self.process = subprocess.Popen(
                 [*_codex_command(), *options, "app-server"],
@@ -146,9 +148,20 @@ class CodexRPC:
     def _read_lines(self) -> None:
         try:
             for line in self.process.stdout:
-                self.messages.put(line)
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(message, dict) and message.get("id") == self.request_id
+                    and "method" not in message
+                ):
+                    self.messages.put(message)
         finally:
             self.messages.put(None)
+
+    def begin_read(self) -> None:
+        self.deadline = time.monotonic() + self.timeout
 
     def _send(self, payload: dict) -> None:
         try:
@@ -165,16 +178,12 @@ class CodexRPC:
             if remaining <= 0:
                 raise QuotaError("读取 Codex 额度超时，请稍后刷新。", code="timeout")
             try:
-                line = self.messages.get(timeout=remaining)
+                message = self.messages.get(timeout=remaining)
             except queue.Empty as exc:
                 raise QuotaError("读取 Codex 额度超时，请稍后刷新。", code="timeout") from exc
-            if line is None:
+            if message is None:
                 raise QuotaError("Codex 额度连接已中断，请检查 CLI 和登录状态。")
-            try:
-                message = json.loads(line)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(message, dict) or message.get("id") != self.request_id:
+            if message.get("id") != self.request_id:
                 continue
             if "error" in message:
                 error = message["error"]
@@ -290,6 +299,9 @@ def normalize_quota(account: dict, response: dict) -> dict:
         "source": "codex-app-server",
         "plan_type": _plan(main.get("planType")) or _plan(account.get("planType")),
         "windows": windows,
+        "ordinary_usage_allowed": (
+            allowed if isinstance(allowed := response.get("ordinaryUsageAllowed"), bool) else None
+        ),
         "rate_limit_reached_types": sorted(reached_types),
         "credits": (
             {
@@ -315,7 +327,7 @@ class QuotaService:
     def __init__(
         self, codex_home: Path, cache_seconds: float = 60,
         *, database: Database | None = None, timezone: str = "Asia/Taipei",
-        value_history: QuotaValueHistory | None = None,
+        value_history: QuotaValueHistory | None = None, reuse_rpc: bool = False,
     ):
         self.codex_home = codex_home
         self.cache_seconds = cache_seconds
@@ -329,10 +341,65 @@ class QuotaService:
         self.archive = QuotaArchive(database, codex_home) if database else None
         self._active_account_key: str | None = None
         self._history_account_key: str | None = None
+        self.reuse_rpc = reuse_rpc
+        self._rpc: CodexRPC | None = None
+        self._rpc_settings: tuple | None = None
+
+    def _close_rpc(self) -> None:
+        rpc, self._rpc = self._rpc, None
+        self._rpc_settings = None
+        if rpc is not None:
+            rpc.__exit__(None, None, None)
+
+    def close(self) -> None:
+        with self.lock:
+            self._close_rpc()
+
+    def _rpc_fingerprint(self) -> tuple | None:
+        # A separate Codex client can replace or remove the login while we
+        # hold a connection. Observe file metadata without reading credentials.
+        try:
+            auth = (self.codex_home / "auth.json").stat()
+        except OSError:
+            return None
+        try:
+            with (self.codex_home / "config.toml").open("rb") as stream:
+                config = tomllib.load(stream)
+                stamp = os.fstat(stream.fileno())
+        except FileNotFoundError:
+            config, stamp = {}, None
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+        if config.get("cli_auth_credentials_store", "file") != "file" or config.get("profile"):
+            return None
+        return (
+            auth.st_ino, auth.st_mtime_ns, auth.st_size,
+            (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size) if stamp else None,
+        )
+
+    @contextmanager
+    def _connection(self) -> Iterator[CodexRPC]:
+        proxy_url = saved_proxy_url(self.database) if self.database is not None else None
+        fingerprint = self._rpc_fingerprint() if self.reuse_rpc else None
+        if fingerprint is None:
+            # A credential store with no auth file can change outside this
+            # process without an observable file change.
+            self._close_rpc()
+            with CodexRPC(self.codex_home, proxy_url=proxy_url) as rpc:
+                yield rpc
+            return
+        settings = (proxy_url, fingerprint)
+        if self._rpc and (self._rpc_settings != settings or self._rpc.process.poll() is not None):
+            self._close_rpc()
+        if self._rpc is None:
+            self._rpc = CodexRPC(self.codex_home, proxy_url=proxy_url).__enter__()
+            self._rpc_settings = settings
+        else:
+            self._rpc.begin_read()
+        yield self._rpc
 
     def _fetch(self) -> dict:
-        proxy_url = saved_proxy_url(self.database) if self.database is not None else None
-        with CodexRPC(self.codex_home, proxy_url=proxy_url) as rpc:
+        with self._connection() as rpc:
             auth_refreshed = False
             try:
                 account = rpc.request("account/read", {"refreshToken": False}).get("account")
@@ -384,6 +451,7 @@ class QuotaService:
         return {
             "status": status, "message": message, "source": "codex-app-server",
             "plan_type": None, "windows": [], "credits": None,
+            "ordinary_usage_allowed": None,
             "rate_limit_reached_types": [],
             "reset_credits_available": None,
             "reset_credits": [],
@@ -409,6 +477,8 @@ class QuotaService:
                 result["error_code"] = exc.code
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 result = self._empty("error", "读取额度失败，请检查 Codex CLI 后重试。")
+            if result["status"] != "ready":
+                self._close_rpc()
             result["checked_at"] = datetime.now(UTC).isoformat()
             result["fetched_at"] = result["checked_at"] if result["status"] == "ready" else None
             key = result.pop("_account_key", None)
