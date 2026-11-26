@@ -9,7 +9,7 @@ import logging
 import re
 import sqlite3
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -25,6 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, field_validator
+from watchfiles import Change, awatch
 
 from .codex_speed import fetch_speed_multipliers
 from .config import CODEX_HOME_METADATA_KEY, Settings, load_saved_settings, validate_codex_home
@@ -44,11 +45,22 @@ from .reports import (
     request_rows,
     session_key,
 )
-from .scanner import SessionScanner
+from .scanner import SESSION_LOG_DIRECTORIES, ScanResult, SessionScanner
 from .session_quota import SessionQuotaHistory
 
 QUOTA_SAMPLE_INTERVAL_SECONDS = 65
 PRICING_CHECK_INTERVAL_SECONDS = 15 * 60
+LOG_WATCH_RETRY_SECONDS = 5
+
+
+def _is_session_log_change(home: Path, change: Change, name: str) -> bool:
+    path = Path(name)
+    if change == Change.deleted or not path.is_relative_to(home):
+        return False
+    relative = path.relative_to(home)
+    if not relative.parts or relative.parts[0] not in SESSION_LOG_DIRECTORIES:
+        return False
+    return path.suffix.lower() == ".jsonl" or (change == Change.added and path.is_dir())
 
 
 def _validate_date(value: str | None, field: str) -> str | None:
@@ -231,6 +243,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     templates = Jinja2Templates(directory=package_dir / "templates")
 
     scan_lock = asyncio.Lock()
+    log_directory_changed = asyncio.Event()
     pricing_refresh_lock = asyncio.Lock()
     initial_task: asyncio.Task | None = None
     quota_condition = asyncio.Condition()
@@ -289,8 +302,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 quota_switching = False
                 quota_condition.notify_all()
 
-    async def run_scan(application: FastAPI, *, raise_errors: bool = False):
+    async def run_scan(
+        application: FastAPI, *, raise_errors: bool = False,
+        watched_scanner: SessionScanner | None = None,
+    ) -> ScanResult | None:
         async with scan_lock:
+            if watched_scanner is not None and scanner is not watched_scanner:
+                return None
             application.state.scan_status = {
                 "state": "running",
                 "started_at": datetime.now(UTC).isoformat(),
@@ -298,7 +316,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "error": None,
             }
             try:
-                result = await asyncio.to_thread(scanner.scan)
+                result = await run_worker(scanner.scan)
             except Exception as exc:
                 application.state.scan_status = {
                     **application.state.scan_status,
@@ -315,15 +333,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "finished_at": datetime.now(UTC).isoformat(),
                 "error": None,
             }
+            if watched_scanner is None or (
+                result.scanned_files
+                or result.priority_trace.get("scanned_rows")
+                or result.priority_trace.get("reset")
+            ):
+                application.state.usage_revision = result.finished_at
             return result
 
-    async def pricing_operation(operation, *args):
+    async def run_worker(operation, *args):
         task = asyncio.create_task(asyncio.to_thread(operation, *args))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            # Catalog fetches have a bounded timeout. Finish the worker before
-            # releasing the refresh lock or shutting down the application.
+            # Keep the operation's lock until the worker has stopped writing.
             with suppress(Exception):
                 await asyncio.shield(task)
             raise
@@ -336,7 +359,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 state="running", started_at=datetime.now(UTC).isoformat(), error=None,
             )
             try:
-                result = await pricing_operation(pricing.refresh_on_startup, active_settings.timezone)
+                result = await run_worker(pricing.refresh_on_startup, active_settings.timezone)
                 if result is None:
                     state, error = "skipped", None
                 else:
@@ -355,6 +378,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 application.state.pricing_refresh_status["finished_at"] = datetime.now(UTC).isoformat()
 
+    async def watch_session_logs(application: FastAPI) -> None:
+        catch_up = False
+        while True:
+            log_directory_changed.clear()
+            watched_scanner = scanner
+            home = watched_scanner.codex_home.absolute()
+            try:
+                async with aclosing(awatch(
+                    home, watch_filter=partial(_is_session_log_change, home),
+                    debounce=2000, step=750,
+                    stop_event=log_directory_changed, rust_timeout=2000, yield_on_timeout=True,
+                )) as batches:
+                    async for changes in batches:
+                        if not changes and not home.is_dir():
+                            raise FileNotFoundError(home)
+                        if changes or catch_up:
+                            await run_scan(application, watched_scanner=watched_scanner)
+                            catch_up = False
+            except (OSError, RuntimeError):
+                if home.is_dir() and not log_directory_changed.is_set():
+                    logging.getLogger(__name__).warning(
+                        "Session log watcher failed; retrying while periodic scanning remains active",
+                        exc_info=True,
+                    )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(log_directory_changed.wait(), LOG_WATCH_RETRY_SECONDS)
+            # Scan once after restarting to pick up writes during the gap.
+            catch_up = True
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         nonlocal initial_task
@@ -365,6 +417,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "finished_at": None,
             "error": None,
         }
+        watch_task = (
+            asyncio.create_task(watch_session_logs(application))
+            if active_settings.scan_interval_minutes > 0 else None
+        )
         initial_task = asyncio.create_task(run_scan(application))
         application.state.pricing_refresh_status = {
             "state": "queued", "started_at": None, "finished_at": None, "error": None,
@@ -411,6 +467,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tasks = [initial_task, pricing_task, pricing_check_task, quota_sampling_task]
             if periodic_task:
                 tasks.append(periodic_task)
+            if watch_task:
+                tasks.append(watch_task)
             for task in tasks:
                 task.cancel()
             with suppress(asyncio.CancelledError):
@@ -419,6 +477,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Codex Token Report", version="0.5.0", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=package_dir / "static"), name="static")
     app.state.settings = active_settings
+    app.state.usage_revision = None
     app.state.database = database
     app.state.pricing = pricing
     app.state.pricing_refresh_status = {
@@ -556,6 +615,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (sqlite3.Error, OSError) as exc:
                 raise HTTPException(status_code=503, detail="保存 Codex 目录失败，请稍后重试。") from exc
             active_settings, scanner, quota = updated, new_scanner, new_quota
+            log_directory_changed.set()
             app.state.settings = active_settings
             app.state.scanner = scanner
             app.state.quota = quota
@@ -790,7 +850,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/pricing/refresh")
     async def refresh_pricing() -> dict:
         async with pricing_refresh_lock:
-            return await pricing_operation(pricing.refresh)
+            return await run_worker(pricing.refresh)
 
     @app.put("/api/pricing/models/{model}/override")
     async def set_price_override(model: str, payload: PriceOverrideRequest) -> dict:
@@ -876,6 +936,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "status": "ok",
             "scan": app.state.scan_status,
+            "usage_revision": app.state.usage_revision,
             "pricing_refresh": app.state.pricing_refresh_status,
             "codex_home_exists": active_settings.codex_home.exists(),
             "database": str(active_settings.database_path),

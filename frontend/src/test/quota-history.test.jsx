@@ -48,6 +48,14 @@ beforeEach(() => {
 });
 
 describe("quota saved history", () => {
+  it("explains a workspace block even if the server does not include a percentage", () => {
+    mount(<QuotaSidebar />, { ...liveQuota, windows: [], rate_limit_reached_types: [
+      "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    ] });
+    expect(screen.getAllByText("Workspace credits are depleted.")).toHaveLength(1);
+    expect(screen.getByText("Workspace credits are depleted.").closest("[role=status]")).toBeTruthy();
+  });
+
   it("requests historical cycles and hides current rows while keeping current conversion cards", async () => {
     const historical = { ...cycle, total: { ...cycle.total, api_usd_known: 4 } };
     mockQuotaApis({

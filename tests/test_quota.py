@@ -93,7 +93,10 @@ def test_multiple_buckets_plan_precedence_and_credits() -> None:
                 "spark": {
                     "limitName": "Spark",
                     "secondary": {"usedPercent": 120, "resetsAt": 1791062171},
+                    "rateLimitReachedType": "rate_limit_reached",
                 },
+                "workspace": {"rateLimitReachedType": "workspace_member_credits_depleted"},
+                "other": {"rateLimitReachedType": "unrecognized"},
             },
             "rateLimitResetCredits": {"availableCount": 0},
         },
@@ -103,6 +106,9 @@ def test_multiple_buckets_plan_precedence_and_credits() -> None:
     assert result["windows"][0]["window_minutes"] == 10080
     assert result["windows"][1]["resets_at"] == 1791062171
     assert result["credits"] == {"balance": 0, "has_credits": False, "unlimited": False}
+    assert result["rate_limit_reached_types"] == [
+        "rate_limit_reached", "workspace_member_credits_depleted",
+    ]
     assert result["reset_credits_available"] == 0
     assert "private@example.com" not in json.dumps(result)
 
@@ -127,6 +133,7 @@ def test_legacy_missing_fields_and_invalid_numbers() -> None:
     empty = normalize_quota({}, {"rateLimits": None, "rateLimitsByLimitId": None})
     assert empty["windows"] == []
     assert empty["credits"] is None
+    assert empty["rate_limit_reached_types"] == []
 
 
 def test_reset_credit_expiries_include_only_available_safe_fields() -> None:

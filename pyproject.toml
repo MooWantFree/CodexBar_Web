@@ -15,6 +15,7 @@ dependencies = [
     "pystray>=0.19.5,<0.20",
     "tzdata>=2026.1",
     "uvicorn[standard]>=0.35,<1",
+    "watchfiles>=1,<2",
 ]
 
 [project.optional-dependencies]

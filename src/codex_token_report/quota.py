@@ -27,6 +27,15 @@ if TYPE_CHECKING:
     from .quota_value_history import QuotaValueHistory
 
 
+RATE_LIMIT_REACHED_TYPES = {
+    "rate_limit_reached",
+    "workspace_owner_credits_depleted",
+    "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached",
+    "workspace_member_usage_limit_reached",
+}
+
+
 class QuotaError(Exception):
     """A safe, user-facing quota error (never includes raw RPC output)."""
 
@@ -223,6 +232,11 @@ def normalize_quota(account: dict, response: dict) -> dict:
     if not buckets and legacy:
         buckets = {legacy.get("limitId") or "codex": legacy}
     main = buckets.get("codex", legacy)
+    reached_types = {
+        reached for bucket in buckets.values()
+        if isinstance(reached := bucket.get("rateLimitReachedType"), str)
+        and reached in RATE_LIMIT_REACHED_TYPES
+    }
     windows = []
     for limit_id, bucket in buckets.items():
         for slot in ("primary", "secondary"):
@@ -276,6 +290,7 @@ def normalize_quota(account: dict, response: dict) -> dict:
         "source": "codex-app-server",
         "plan_type": _plan(main.get("planType")) or _plan(account.get("planType")),
         "windows": windows,
+        "rate_limit_reached_types": sorted(reached_types),
         "credits": (
             {
                 "balance": _finite_number(credits.get("balance")),
@@ -369,6 +384,7 @@ class QuotaService:
         return {
             "status": status, "message": message, "source": "codex-app-server",
             "plan_type": None, "windows": [], "credits": None,
+            "rate_limit_reached_types": [],
             "reset_credits_available": None,
             "reset_credits": [],
             "reset_credits_details_available": False,

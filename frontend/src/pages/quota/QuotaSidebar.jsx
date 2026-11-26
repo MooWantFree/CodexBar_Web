@@ -7,6 +7,14 @@ import { formatDateTime, formatNumber, quotaWindowLabel } from "../../lib/format
 import { LoadingStatus, UsageSkeleton } from "../../components/UsageSkeleton";
 import { planLabel, valueTime, percent } from "./QuotaShared";
 
+const limitMessages = new Map([
+  ["rate_limit_reached", "quota:rateLimitReached"],
+  ["workspace_owner_credits_depleted", "quota:workspaceCreditsDepleted"],
+  ["workspace_member_credits_depleted", "quota:workspaceCreditsDepleted"],
+  ["workspace_owner_usage_limit_reached", "quota:workspaceUsageLimitReached"],
+  ["workspace_member_usage_limit_reached", "quota:workspaceUsageLimitReached"],
+]);
+
 export function QuotaSidebar() {
   const { quota, quotaLoading, quotaRefreshing, quotaError, refreshQuota, scanning } = useDashboard();
   const dialog = useRef(null);
@@ -16,11 +24,14 @@ export function QuotaSidebar() {
   useEffect(() => { dialog.current?.close?.(); setOpen(false); }, [quota?.reset_history_scope, quota?.status]);
   const ready = quota?.status === "ready";
   const windows = ready ? quota.windows || [] : [];
+  const limitReasons = ready
+    ? [...new Set((quota.rate_limit_reached_types || []).map(type => limitMessages.get(type)).filter(Boolean))]
+    : [];
   const credits = quota?.reset_credits || [];
   const count = ready ? Number(quota.reset_credits_available) || 0 : 0;
   const urgent = ready && credits.some(credit => credit.expires_at != null && credit.expires_at * 1000 > now && credit.expires_at * 1000 - now <= 72 * 60 * 60 * 1000);
   const notices = ready ? [
-    !windows.length && t("quota:noPercentageQuotaWasReturned"),
+    !windows.length && !limitReasons.length && t("quota:noPercentageQuotaWasReturned"),
     quota.archive_status === "error" && t("quota:rawQuotaReadingsCouldNotBeSaved"),
     quota.reset_history_status === "error" && t("quota:resetRecordsCouldNotBeSaved"),
     quota.value_history_status === "error" && t("quota:readingHistorySaveError"),
@@ -35,7 +46,7 @@ export function QuotaSidebar() {
   function closeCredits() { dialog.current?.close?.(); setOpen(false); }
   return <><LoadingStatus loading={loading}>{t("quota:readingAccountQuota")}</LoadingStatus><section id="quotaPanel" className="sidebar-quota" aria-labelledby="quotaTitle" aria-busy={busy}>
     <div className="quota-heading"><h2 id="quotaTitle">{t("quota:currentAccount")}</h2><span id="quotaPlan" className={`quota-plan${loading ? " quota-skeleton" : ""}`} aria-hidden={loading || undefined} title={loading ? undefined : ready ? planLabel(quota) : t("quota:liveQuotaUnavailable")}>{loading ? "" : ready ? planLabel(quota) : t("quota:liveQuotaUnavailable")}</span></div>
-    <div id="quotaWindows" className="quota-grid">
+    {(!limitReasons.length || windows.length > 0) && <div id="quotaWindows" className="quota-grid">
       {loading ? [0, 1].map(index => <div className="quota-skeleton-window" key={index} aria-hidden="true"><div className="quota-window-heading"><span className="quota-skeleton skeleton-label" /><span className="quota-skeleton skeleton-value" /></div><span className="quota-skeleton skeleton-bar" /><span className="quota-skeleton skeleton-reset" /></div>)
         : windows.length ? windows.map((window, index) => {
           const remaining = window.remaining_percent;
@@ -47,6 +58,9 @@ export function QuotaSidebar() {
             <small title={window.resets_at == null ? reset : t("quota:resetsAt", { time: valueTime(window.resets_at * 1000) })}>{reset}</small>
           </article>;
         }) : <div className="quota-empty">{t("quota:quotaUnavailable")}</div>}
+    </div>}
+    <div className="quota-limit-notice error-text" role="status">
+      {limitReasons.map(key => <p key={key}>{t(key)}</p>)}
     </div>
     {loading ? <p id="quotaStatus" className="fine-print" aria-hidden="true"><UsageSkeleton className="usage-line-skeleton" /></p> : (notices.length > 0 || count > 0) && <p id="quotaStatus" className={`fine-print${quota?.status === "error" ? " error-text" : ""}`} aria-live="polite" title={[count > 0 && resetLabel, ...notices].filter(Boolean).join(" · ")}>
       {count > 0 && <><button type="button" className={`quota-reset-trigger${urgent ? " expiring" : ""}`} aria-controls="quotaResetPopover" aria-haspopup="dialog" aria-expanded={open} onClick={showCredits}>{resetLabel}</button>{notices.length > 0 ? " · " : ""}</>}{notices.join(" · ")}

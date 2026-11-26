@@ -28,7 +28,7 @@ uv run codex-token-report --port 8765 --tray
 | `--codex-home 路径` | 已保存的目录; 首次使用为用户主目录下的 `.codex` | 指定 Codex 日志目录. |
 | `--data-dir 路径` | Windows: `$env:LOCALAPPDATA\CodexTokenReport`; macOS / Linux: `~/.local/share/codex-token-report` | 指定统计数据库等应用数据的保存目录. |
 | `--timezone 时区` | `Asia/Taipei` | 统计使用的 IANA 时区, 如 `Asia/Shanghai`. |
-| `--scan-interval-minutes 分钟` | `60` | 后台日志扫描间隔; `0` 关闭定时扫描. |
+| `--scan-interval-minutes 分钟` | `60` | 日志变化会触发扫描并更新打开的用量报表。此参数设定定时补扫间隔，`0` 关闭两种后台扫描。 |
 | `--scan-only` | 不启用 | 只扫描一次后退出, 不启动网页或托盘; 优先于 `--tray`. |
 | `-h` / `--help` | 不启用 | 显示帮助后退出. |
 
