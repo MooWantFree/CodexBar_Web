@@ -1,11 +1,17 @@
-import {createContext, useCallback, useContext, useMemo, useState} from 'react';
+import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {useSearchParams} from 'react-router-dom';
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
+import {UsageRevisionContext} from '../components/ServiceConnectionGuard';
 import {apiGet, apiPost, apiPut} from '../lib/api';
 import {readRange, rangeQuery} from '../lib/range';
 
 const DashboardContext = createContext(null);
 export const QUOTA_POLL_INTERVAL_MS = 65_000;
+
+const usageQueries = new Set(['summary', 'projects', 'project-daily', 'sessions', 'session-detail']);
+const isUsageQuery = query => usageQueries.has(query.queryKey[0]);
+const isQuotaValueQuery = query => String(query.queryKey[0]).startsWith('quota-value');
+const isQuotaQuery = query => query.queryKey[0] === 'quota' || isQuotaValueQuery(query);
 
 export function offlineQuota(snapshot, error) {
   if (!error) return snapshot;
@@ -22,6 +28,9 @@ export function DashboardProvider({config, children}) {
   const [activeConfig, setActiveConfig] = useState(config);
   const [params, setParams] = useSearchParams();
   const client = useQueryClient();
+  const usageRevision = useContext(UsageRevisionContext);
+  const lastUsageRevision = useRef(usageRevision);
+  const manualScanRevision = useRef(null);
   const range = useMemo(() => readRange(params, activeConfig), [params, activeConfig]);
   const applyConfig = useCallback(next => {
     setActiveConfig(current => ({...current, ...next}));
@@ -36,19 +45,22 @@ export function DashboardProvider({config, children}) {
     setParams(nextParams, {replace: true});
   }, [range, params, setParams]);
   const quotaMutation = useMutation({
-    onMutate: () => client.cancelQueries({predicate: query => query.queryKey[0] === 'quota' || String(query.queryKey[0]).startsWith('quota-value')}),
+    onMutate: () => client.cancelQueries({predicate: isQuotaQuery}),
     mutationFn: () => apiPost('/api/quota/refresh'),
-    onError: () => { void client.invalidateQueries({predicate: query => query.state.data === undefined && (query.queryKey[0] === 'quota' || String(query.queryKey[0]).startsWith('quota-value'))}); },
+    onError: () => { void client.invalidateQueries({predicate: query => query.state.data === undefined && isQuotaQuery(query)}); },
     onSuccess: async snapshot => {
       client.setQueryData(['quota'], snapshot);
-      await client.invalidateQueries({predicate: query => query.queryKey[0] !== 'quota'});
+      await client.invalidateQueries({predicate: isQuotaValueQuery});
     },
   });
   const scanMutation = useMutation({
     onMutate: () => client.cancelQueries({predicate: query => query.queryKey[0] !== 'quota'}),
     mutationFn: () => apiPost('/api/scan'),
     onError: () => { void client.invalidateQueries({predicate: query => query.state.data === undefined && query.queryKey[0] !== 'quota'}); },
-    onSuccess: () => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'quota'}),
+    onSuccess: result => {
+      manualScanRevision.current = result?.finished_at ?? null;
+      return client.invalidateQueries({predicate: query => query.queryKey[0] !== 'quota'});
+    },
   });
   const settingsMutation = useMutation({
     mutationFn: values => apiPut('/api/settings', values),
@@ -60,7 +72,7 @@ export function DashboardProvider({config, children}) {
       scanMutation.reset();
       // A new log root may belong to another account. Discard its former live
       // snapshot and saved-value cache before requesting the new source.
-      client.removeQueries({predicate: query => String(query.queryKey[0]).startsWith('quota-value')});
+      client.removeQueries({predicate: isQuotaValueQuery});
       client.setQueryData(['quota'], null);
       client.setQueryData(['settings'], result);
       applyConfig({...result.ui_config, codexHome: result.codex_home});
@@ -83,6 +95,24 @@ export function DashboardProvider({config, children}) {
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: true,
   });
+  useEffect(() => {
+    if (!usageRevision || lastUsageRevision.current === usageRevision) return;
+    lastUsageRevision.current = usageRevision;
+    if (manualScanRevision.current === usageRevision) return;
+    const filters = {predicate: isUsageQuery};
+    const reading = new Set(client.getQueryCache().findAll({
+      ...filters, type: 'active', fetchStatus: 'fetching',
+    }));
+    const options = {cancelRefetch: false};
+    let current = true;
+    void client.invalidateQueries(filters, options).then(() => {
+      // Finish existing reads before fetching data from the latest scan.
+      if (current && reading.size) {
+        return client.invalidateQueries({predicate: query => reading.has(query)}, options);
+      }
+    });
+    return () => { current = false; };
+  }, [client, usageRevision]);
   // A later automatic read can recover from a failed manual refresh.
   const quotaError = quotaQuery.error || (quotaMutation.error && quotaMutation.submittedAt >= quotaQuery.dataUpdatedAt ? quotaMutation.error : null);
   const quota = useMemo(() => offlineQuota(quotaQuery.data, quotaError), [quotaQuery.data, quotaError]);

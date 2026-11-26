@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import {MemoryRouter, useNavigate, useLocation} from 'react-router-dom';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 import {DashboardProvider, useDashboard} from '../context/DashboardContext';
+import {UsageRevisionContext} from '../components/ServiceConnectionGuard';
 import {apiGet} from '../lib/api';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -60,6 +61,44 @@ it('moves failed live refreshes to offline display, then changes account without
   await waitFor(() => expect(JSON.parse(screen.getByTestId('quota').textContent)).toMatchObject({status: 'ready', reset_history_scope: 'account-b', windows: [{remaining_percent: 10}]}));
 });
 describe('scan invalidation', () => {
+  it('reloads the open usage report when a new scan revision arrives', async () => {
+    let calls = 3;
+    let finishReport;
+    const fetch = vi.fn(async (path, {signal}) => {
+      if (path !== '/api/summary') return json({status: 'ready', windows: []});
+      if (calls === 4) {
+        return new Promise((resolve, reject) => {
+          finishReport = () => resolve(json({total: {calls: 4}}));
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      return json({total: {calls}});
+    });
+    vi.stubGlobal('fetch', fetch);
+    const client = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    const tree = revision => <QueryClientProvider client={client}><MemoryRouter>
+      <UsageRevisionContext.Provider value={revision}><DashboardProvider config={config}>
+        <ReportProbe queryKey={['summary', 'date-range']} path="/api/summary" />
+      </DashboardProvider></UsageRevisionContext.Provider>
+    </MemoryRouter></QueryClientProvider>;
+    const view = render(tree('first'));
+    client.setQueryData(['projects', 'older-range'], {});
+    await waitFor(() => expect(screen.getByTestId('report').textContent).toContain('"calls":3'));
+    calls = 4;
+    view.rerender(tree('second'));
+    await waitFor(() => expect(finishReport).toBeDefined());
+    calls = 5;
+    view.rerender(tree('third'));
+    expect(fetch.mock.calls.filter(([path]) => path === '/api/summary')).toHaveLength(2);
+    finishReport();
+    await waitFor(() => expect(screen.getByTestId('report').textContent).toContain('"calls":5'));
+    view.rerender(tree('third'));
+    expect(fetch.mock.calls.map(([path]) => path).sort()).toEqual([
+      '/api/quota', '/api/summary', '/api/summary', '/api/summary',
+    ]);
+    expect(client.getQueryState(['projects', 'older-range']).isInvalidated).toBe(true);
+  });
+
   it('invalidates cached reports while preserving the latest explicit quota snapshot', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({status: 'ready', windows: []})));
     const client = mount();
@@ -92,6 +131,20 @@ describe('scan invalidation', () => {
     expect(reads).toBe(2);
     expect(JSON.parse(screen.getByTestId('report').textContent)).toEqual({total: {calls: 7}});
   });
+});
+
+it('refreshes quota-dependent data without invalidating usage reports or settings', async () => {
+  const quota = {status: 'ready', windows: []};
+  const fetch = vi.fn().mockResolvedValue(json(quota));
+  vi.stubGlobal('fetch', fetch);
+  const client = mount(['/overview'], <ReportProbe queryKey={['summary', 'date-range']} path="/api/summary" />);
+  client.setQueryData(['quota-value'], {});
+  client.setQueryData(['settings'], {});
+  await waitFor(() => expect(screen.getByTestId('report-pending').textContent).toBe('false'));
+  await userEvent.click(screen.getByText('Refresh'));
+  await waitFor(() => expect(client.getQueryState(['quota-value']).isInvalidated).toBe(true));
+  expect(client.getQueryState(['settings']).isInvalidated).toBe(false);
+  expect(fetch.mock.calls.filter(([path]) => path === '/api/summary')).toHaveLength(1);
 });
 
 it('restarts initially pending quota and value reads after a manual refresh fails', async () => {

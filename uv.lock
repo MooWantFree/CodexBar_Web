@@ -120,6 +120,7 @@ dependencies = [
     { name = "pystray" },
     { name = "tzdata" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "watchfiles" },
 ]
 
 [package.optional-dependencies]
@@ -148,6 +149,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12,<1" },
     { name = "tzdata", specifier = ">=2026.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.35,<1" },
+    { name = "watchfiles", specifier = ">=1,<2" },
 ]
 provides-extras = ["desktop", "tray-linux", "dev"]
 

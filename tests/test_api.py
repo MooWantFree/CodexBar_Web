@@ -1,5 +1,7 @@
 import asyncio
+import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -135,6 +137,53 @@ def test_server_startup_does_not_wait_for_initial_scan(tmp_path: Path) -> None:
         assert health.status_code == 200
         assert health.json()["scan"]["state"] == "running"
         release.set()
+
+
+def test_log_watcher_ingests_new_usage_and_publishes_a_revision(tmp_path: Path) -> None:
+    home = tmp_path / ".codex"
+    (home / "sessions").mkdir(parents=True)
+    app = create_app(Settings(codex_home=home, data_dir=tmp_path / "data"))
+
+    def next_revision(client, previous):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            current = client.get("/api/health").json()["usage_revision"]
+            if current != previous:
+                return current
+            time.sleep(0.05)
+        raise AssertionError("Usage revision did not change")
+
+    def write_usage(path, tokens, second):
+        event = {
+            "timestamp": f"2026-10-02T02:00:{second:02d}Z",
+            "type": "token_usage_record",
+            "payload": {"usage": {"input_tokens": tokens, "total_tokens": tokens}},
+        }
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+
+    with TestClient(app) as client:
+        revision = next_revision(client, None)
+        # The archive tree may appear after the service has started.
+        archived = home / "archived_sessions"
+        archived.mkdir()
+        rollout = archived / "rollout-2026-10-02T02-00-00-11111111-1111-1111-1111-111111111111.jsonl"
+        write_usage(rollout, 23, 1)
+        revision = next_revision(client, revision)
+        summary = "/api/summary?start=2026-10-02&end=2026-10-02"
+        assert client.get(summary).json()["total"]["total_tokens"] == 23
+        write_usage(rollout, 31, 2)
+        revision = next_revision(client, revision)
+        assert client.get(summary).json()["total"]["total_tokens"] == 54
+
+        selected = tmp_path / "other-codex-home"
+        (selected / "sessions").mkdir(parents=True)
+        assert client.put("/api/settings", json={"codex_home": str(selected)}).status_code == 200
+        write_usage(rollout, 101, 3)
+        new_rollout = selected / "sessions" / rollout.name.replace("11111111", "22222222", 1)
+        write_usage(new_rollout, 42, 4)
+        next_revision(client, revision)
+        assert client.get(summary).json()["total"]["total_tokens"] == 96
 
 
 def test_pricing_override_api_round_trip(tmp_path: Path) -> None:

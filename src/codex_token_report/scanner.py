@@ -20,6 +20,7 @@ from .tiers import PriorityTraceScanner, normalize_service_tier
 
 SCANNER_PARSER_VERSION = "9"
 PREFIX_ANCHOR_BYTES = 4096
+SESSION_LOG_DIRECTORIES = ("sessions", "archived_sessions")
 
 
 @dataclass(slots=True)
@@ -213,7 +214,7 @@ class SessionScanner:
     def _session_files(self) -> tuple[list[Path], list[str]]:
         paths: list[Path] = []
         missing: list[str] = []
-        for name in ("sessions", "archived_sessions"):
+        for name in SESSION_LOG_DIRECTORIES:
             directory = self.codex_home / name
             if not directory.exists():
                 missing.append(str(directory))

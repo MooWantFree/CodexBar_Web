@@ -32,7 +32,7 @@ def _parser() -> argparse.ArgumentParser:
         "--scan-interval-minutes",
         type=int,
         default=None,
-        help="Background scan interval; 0 disables it, default: 60",
+        help="Periodic scan interval in minutes (default: 60); 0 also disables log watching",
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser")
     parser.add_argument("--tray", action="store_true", help="Run in the system tray / menu bar")
