@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from os import stat_result
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -21,6 +24,15 @@ from .tiers import PriorityTraceScanner, normalize_service_tier
 SCANNER_PARSER_VERSION = "9"
 PREFIX_ANCHOR_BYTES = 4096
 SESSION_LOG_DIRECTORIES = ("sessions", "archived_sessions")
+ROLLOUT_FILENAME = re.compile(
+    r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
+    r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl",
+    re.IGNORECASE,
+)
+
+
+def _file_stamp(info: stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 @dataclass(slots=True)
@@ -39,6 +51,8 @@ class ScanResult:
     skipped_copied_events: int = 0
     duration_seconds: float = 0.0
     timings_seconds: dict[str, float] = field(default_factory=dict)
+    retry_required: bool = False
+    metadata_changed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -136,10 +150,29 @@ class ParsedFile:
 
 
 class SessionScanner:
-    def _scan_titles(self) -> None:
+    def _title_source_stamps(self) -> tuple | None:
+        sources = [self.codex_home / "session_index.jsonl"]
+        for path in sorted(self.codex_home.glob("state_*.sqlite")):
+            sources.extend((path, path.with_name(path.name + "-wal"),
+                            path.with_name(path.name + "-journal")))
+        stamps = []
+        for path in sources:
+            try:
+                stamps.append((path, _file_stamp(path.stat())))
+            except FileNotFoundError:
+                stamps.append((path, None))
+            except OSError:
+                return None
+        return tuple(stamps)
+
+    def _scan_titles(self, *, skip_unchanged: bool = False) -> bool:
+        stamps = self._title_source_stamps()
+        if skip_unchanged and stamps is not None and stamps == self._last_title_sources:
+            return False
         # Titles are metadata; never derive them from user/assistant message bodies.
         titles = {}
         metadata = {}
+        readable = True
         index = self.codex_home / "session_index.jsonl"
         try:
             with index.open(encoding="utf-8") as stream:
@@ -152,8 +185,10 @@ class SessionScanner:
                             titles[identity] = title.strip()[:500]
                     except (ValueError, AttributeError):
                         continue
-        except (OSError, UnicodeError):
+        except FileNotFoundError:
             pass
+        except (OSError, UnicodeError):
+            readable = False
         for path in sorted(self.codex_home.glob("state_*.sqlite"), reverse=True):
             try:
                 with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as source:
@@ -195,11 +230,14 @@ class SessionScanner:
                                     known["is_subagent"] or relationship["is_subagent"]
                                 )
                     except (sqlite3.Error, ValueError, TypeError):
-                        pass
+                        readable = False
             except (sqlite3.Error, OSError):
-                continue
-        self.database.save_session_titles(titles)
-        self.database.save_session_metadata(metadata)
+                readable = False
+        titles_changed = self.database.save_session_titles(titles)
+        relationships_changed = self.database.save_session_metadata(metadata)
+        stable = readable and stamps is not None and stamps == self._title_source_stamps()
+        self._last_title_sources = stamps if stable else None
+        return titles_changed or relationships_changed
 
     def __init__(self, *, codex_home: Path, database: Database, timezone: str) -> None:
         self.codex_home = codex_home
@@ -209,6 +247,7 @@ class SessionScanner:
         self.session_quota = SessionQuotaHistory(database)
         self.projects = ProjectResolver()
         self._lock = threading.Lock()
+        self._last_title_sources: tuple | None = None
         self.database.prepare_scanner_version(SCANNER_PARSER_VERSION)
 
     def _session_files(self) -> tuple[list[Path], list[str]]:
@@ -601,6 +640,10 @@ class SessionScanner:
             )
             state.sidechat_history_start_ordinal = retained_state.sidechat_history_start_ordinal
 
+        if state.session_id is None and (rollout := ROLLOUT_FILENAME.fullmatch(path.name)):
+            # Keep anonymous tails of standard rollouts identifiable after an archive move.
+            state.session_id = rollout[1].lower()
+
         if incremental and previous_mode == "fallback" and usage_records:
             requires_full_rescan = True
         if previous_mode == "records" or usage_records:
@@ -643,12 +686,22 @@ class SessionScanner:
         parsed = self._parse_file(path)
         return parsed.events, parsed.parse_errors
 
-    def scan(self, *, incremental_tiers: bool = False) -> ScanResult:
+    def scan(
+        self, *, incremental_tiers: bool = False, log_paths: Iterable[Path] | None = None,
+    ) -> ScanResult:
         with self._lock:
             started = datetime.now(UTC)
             scan_started = perf_counter()
-            files, missing = self._session_files()
-            fingerprints = self.database.file_fingerprints()
+            if log_paths is None:
+                files, missing = self._session_files()
+                fingerprints = self.database.file_fingerprints()
+            else:
+                files = sorted(set(log_paths))
+                missing = [
+                    str(self.codex_home / name) for name in SESSION_LOG_DIRECTORIES
+                    if not (self.codex_home / name).exists()
+                ]
+                fingerprints = None
             discovered_at = perf_counter()
             scanned = 0
             unchanged = 0
@@ -656,22 +709,31 @@ class SessionScanner:
             stored = 0
             parse_errors = 0
             skipped_copied_events = 0
+            retry_required = False
 
             for path in files:
                 try:
                     stat = path.stat()
+                    source_file = str(path.resolve())
                 except OSError:
                     parse_errors += 1
+                    retry_required = True
                     continue
-                source_file = str(path.resolve())
-                if fingerprints.get(source_file) == (stat.st_mtime_ns, stat.st_size):
+                if fingerprints is None:
+                    old_state = self.database.get_file_state(source_file)
+                    fingerprint = (
+                        (old_state["mtime_ns"], old_state["size_bytes"]) if old_state else None
+                    )
+                else:
+                    old_state = None
+                    fingerprint = fingerprints.get(source_file)
+                if fingerprint == (stat.st_mtime_ns, stat.st_size):
                     unchanged += 1
                     continue
 
-                old_state = (
-                    self.database.get_file_state(source_file)
-                    or self.database.get_moved_file_state(source_file)
-                )
+                if fingerprints is not None:
+                    old_state = self.database.get_file_state(source_file)
+                old_state = old_state or self.database.get_moved_file_state(source_file)
                 retained_state = (
                     ParserState.from_json(old_state["parser_state_json"])
                     if old_state else None
@@ -710,12 +772,19 @@ class SessionScanner:
                         parsed = self._parse_file(path, retained_state=retained_state)
                 except OSError:
                     parse_errors += 1
+                    retry_required = True
                     continue
 
                 try:
                     observed_stat = path.stat()
                 except OSError:
                     parse_errors += 1
+                    retry_required = True
+                    continue
+                if (_file_stamp(stat) != _file_stamp(observed_stat)
+                        or parsed.size_bytes != observed_stat.st_size):
+                    # Avoid advancing a checkpoint for a file changed mid-read.
+                    retry_required = True
                     continue
 
                 scanned += 1
@@ -784,9 +853,14 @@ class SessionScanner:
             )
             classified_at = perf_counter()
 
-            self.database.capture_price_snapshots()
+            if log_paths is None:
+                self.database.capture_price_snapshots()
+            else:
+                self.database.capture_price_snapshots(pending_only=True)
             snapshots_finished_at = perf_counter()
-            self._scan_titles()
+            metadata_changed = (
+                self._scan_titles() if log_paths is None else self._scan_titles(skip_unchanged=True)
+            )
             titles_finished_at = perf_counter()
 
             finished = datetime.now(UTC)
@@ -807,6 +881,8 @@ class SessionScanner:
                 # of this timing record itself. Wall-clock adjustments must not
                 # affect elapsed durations.
                 duration_seconds=titles_finished_at - scan_started,
+                retry_required=retry_required,
+                metadata_changed=bool(metadata_changed),
                 timings_seconds={
                     "discovery": discovered_at - scan_started,
                     "session_files": files_finished_at - discovered_at,

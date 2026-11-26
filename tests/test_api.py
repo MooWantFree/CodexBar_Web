@@ -142,6 +142,7 @@ def test_server_startup_does_not_wait_for_initial_scan(tmp_path: Path) -> None:
 def test_log_watcher_ingests_new_usage_and_publishes_a_revision(tmp_path: Path) -> None:
     home = tmp_path / ".codex"
     (home / "sessions").mkdir(parents=True)
+    (home / "sessions" / "unchanged.jsonl").touch()
     app = create_app(Settings(codex_home=home, data_dir=tmp_path / "data"))
 
     def next_revision(client, previous):
@@ -174,7 +175,15 @@ def test_log_watcher_ingests_new_usage_and_publishes_a_revision(tmp_path: Path) 
         assert client.get(summary).json()["total"]["total_tokens"] == 23
         write_usage(rollout, 31, 2)
         revision = next_revision(client, revision)
-        assert client.get(summary).json()["total"]["total_tokens"] == 54
+        data = client.get(summary).json()
+        assert data["total"]["total_tokens"] == 54
+        assert data["last_scan"]["discovered_files"] == 1
+
+        rollout = rollout.rename(home / "sessions" / rollout.name)
+        revision = next_revision(client, revision)
+        data = client.get(summary).json()
+        assert data["total"]["total_tokens"] == 54
+        assert data["last_scan"]["discovered_files"] == 2
 
         selected = tmp_path / "other-codex-home"
         (selected / "sessions").mkdir(parents=True)
@@ -184,6 +193,46 @@ def test_log_watcher_ingests_new_usage_and_publishes_a_revision(tmp_path: Path) 
         write_usage(new_rollout, 42, 4)
         next_revision(client, revision)
         assert client.get(summary).json()["total"]["total_tokens"] == 96
+
+
+def test_log_watcher_reconciles_writes_during_restart(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / ".codex"
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    interrupt = threading.Event()
+    watched = 0
+
+    async def fake_watch(*_, stop_event, **__):
+        nonlocal watched
+        watched += 1
+        yield set()
+        if watched == 1:
+            while not interrupt.is_set():
+                await asyncio.sleep(0.01)
+            raise OSError("simulated watch interruption")
+        await stop_event.wait()
+
+    monkeypatch.setattr(main, "awatch", fake_watch)
+    monkeypatch.setattr(main, "LOG_WATCH_RETRY_SECONDS", 0.01)
+    app = create_app(Settings(codex_home=home, data_dir=tmp_path / "data"))
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 6
+        while client.get("/api/health").json()["scan"]["state"] != "complete":
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+        (sessions / "during-interruption.jsonl").write_text(json.dumps({
+            "timestamp": "2026-10-02T02:00:01Z",
+            "type": "token_usage_record",
+            "payload": {"usage": {"input_tokens": 23, "total_tokens": 23}},
+        }) + "\n", encoding="utf-8")
+        interrupt.set()
+
+        summary = "/api/summary?start=2026-10-02&end=2026-10-02"
+        deadline = time.monotonic() + 6
+        while client.get(summary).json()["total"]["total_tokens"] != 23:
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+        assert watched == 2
 
 
 def test_pricing_override_api_round_trip(tmp_path: Path) -> None:

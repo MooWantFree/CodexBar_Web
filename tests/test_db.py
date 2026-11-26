@@ -54,6 +54,39 @@ def _merge_alias(
     return str(incoming_event["event_id"])
 
 
+def test_pending_price_snapshots_backfill_existing_calls_and_wait_for_revision(
+    alias_database: Database, alias_event: dict[str, Any],
+) -> None:
+    first_id = alias_event["event_id"]
+    with alias_database.connect() as connection:
+        Database._insert_events(connection, Database._event_list([alias_event]))
+        # Simulate upgrading a database that collected calls before the queue.
+        connection.execute("DELETE FROM price_snapshot_pending")
+        connection.execute("DELETE FROM metadata WHERE key = 'price_snapshot_queue_ready'")
+    database = Database(alias_database.path)
+    database.capture_price_snapshots(pending_only=True)
+    with database.connect() as connection:
+        assert connection.execute("SELECT event_id FROM price_snapshot_pending").fetchone()[0] == first_id
+
+    database.record_price_revision({"source": "first"}, "2026-09-21T00:00:00+00:00")
+    database.capture_price_snapshots(pending_only=True)
+    before, _ = database.price_snapshot_data([first_id])
+    assert before[first_id]["inferred"] == 1
+    second = {
+        **alias_event, "event_id": "second-event", "timestamp_utc": "2026-09-22T00:00:00+00:00",
+    }
+    database.record_price_revision({"source": "second"}, "2026-09-22T00:00:00+00:00")
+    with database.connect() as connection:
+        Database._insert_events(connection, Database._event_list([second]))
+    database.capture_price_snapshots(pending_only=True)
+    after, _ = database.price_snapshot_data([first_id, "second-event"])
+    assert after[first_id] == before[first_id]
+    assert after["second-event"]["revision_id"] != before[first_id]["revision_id"]
+    assert after["second-event"]["inferred"] == 0
+    database.capture_price_snapshots()
+    assert database.price_snapshot_data([first_id, "second-event"])[0] == after
+
+
 def test_event_alias_matches_response_without_fallback_fields(
     alias_database: Database, alias_event: dict[str, Any]
 ) -> None:
