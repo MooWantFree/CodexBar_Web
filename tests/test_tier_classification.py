@@ -88,9 +88,12 @@ def _save_trace(
     )
 
 
-def _classify(database: Database, source: str = "logs_2.sqlite") -> dict[str, int]:
+def _classify(
+    database: Database, source: str = "logs_2.sqlite", *, incremental: bool = False,
+) -> dict[str, int]:
     return database.classify_service_tiers(
         source_path=source, coverage_start_utc=None, coverage_end_utc=None,
+        incremental=incremental,
     )
 
 
@@ -180,7 +183,7 @@ def test_source_switch_and_new_coverage_reclassify_history(tmp_path: Path) -> No
     }
     _take_updates(database)
 
-    assert _classify(database, "second.sqlite") == {
+    assert _classify(database, "second.sqlite", incremental=True) == {
         "standard": 0, "priority": 1, "unknown": 3,
     }
     assert _classifications(database)["traced"] == ("unknown", None, "event-model")
@@ -208,6 +211,43 @@ def test_source_switch_and_new_coverage_reclassify_history(tmp_path: Path) -> No
         "standard": 3, "priority": 1, "unknown": 0,
     }
     assert _take_updates(database) == ["gap"]
+
+
+def test_incremental_reclassifies_appended_calls_and_late_evidence_after_retry(tmp_path: Path) -> None:
+    database = _database(tmp_path, [
+        _event("late", session_service_tier="standard"),
+        _event("covered"),
+        _event("unrelated", timestamp_utc="2026-09-20T05:30:00+00:00"),
+    ])
+    _classify(database)
+    _take_updates(database)
+    database.append_file_events(
+        source_file="rollout.jsonl", session_id=None, mtime_ns=2, size_bytes=2,
+        events=[_event("added", turn_id="late")], parse_errors=0,
+        scanned_at="2026-09-20T06:00:00+00:00", parser_mode="usage",
+        parser_state_json=None, append_safe=False,
+    )
+    _save_trace(
+        database, turn_id="late",
+        coverage=("2026-09-20T00:00:00+00:00", "2026-09-20T01:00:00+00:00"),
+    )
+    with database.connect() as connection:
+        pending = {r[0] for r in connection.execute("SELECT event_id FROM tier_classification_pending")}
+        assert pending == {"late", "added", "covered"}
+        connection.execute("""
+            CREATE TRIGGER interrupt_classification BEFORE UPDATE ON usage_events
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        _classify(database, incremental=True)
+    with database.connect() as connection:
+        connection.execute("DROP TRIGGER interrupt_classification")
+    assert _classify(database, incremental=True) == {"standard": 1, "priority": 2, "unknown": 1}
+    assert _take_updates(database) == ["added", "covered", "late"]
+    assert _classifications(database)["late"] == ("priority", "logs_2_request", "trace-model")
+    assert _classifications(database)["covered"] == ("standard", "logs_2_absence", "event-model")
+    assert _classify(database, incremental=True) == _classify(database)
+    assert _take_updates(database) == []
 
 
 def test_reports_group_blank_usage_model_using_matched_requests(tmp_path: Path) -> None:

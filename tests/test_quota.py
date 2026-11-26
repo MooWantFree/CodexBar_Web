@@ -160,6 +160,11 @@ def test_reset_credit_expiries_include_only_available_safe_fields() -> None:
     assert count_only["reset_credits_details_available"] is False
 
 
+@pytest.mark.parametrize(("raw", "expected"), [(True, True), (False, False), (None, None), (0, None)])
+def test_ordinary_usage_allowed_is_a_tristate(raw, expected):
+    assert normalize_quota({}, {"ordinaryUsageAllowed": raw})["ordinary_usage_allowed"] is expected
+
+
 @pytest.fixture
 def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     script = tmp_path / "fake_cli.py"
@@ -281,10 +286,35 @@ def test_cache_refresh_failure_and_concurrent_requests(
 
 
 def test_quota_api_and_refresh(fake_cli: Path) -> None:
+    auth = fake_cli / "auth.json"
+    auth.write_text("{}", encoding="utf-8")
     app = create_app(Settings(codex_home=fake_cli, data_dir=fake_cli / "data", scan_interval_minutes=0))
     with TestClient(app) as client:
         result = client.get("/api/quota")
         assert result.status_code == 200
         assert result.json()["windows"][0]["remaining_percent"] == 75
         assert client.get("/api/quota").json()["fetched_at"] == result.json()["fetched_at"]
+        first = app.state.quota._rpc
+        first.deadline = 0
         assert client.post("/api/quota/refresh").json()["fetched_at"] != result.json()["fetched_at"]
+        assert app.state.quota._rpc is first
+        methods = [json.loads(line)["method"] for line in (fake_cli / "requests.jsonl").read_text().splitlines()]
+        assert methods.count("initialize") == 1
+        assert methods.count("account/rateLimits/read") == 2
+
+        auth.write_text('{"changed":true}', encoding="utf-8")
+        assert client.post("/api/quota/refresh").json()["status"] == "ready"
+        assert first.process.poll() is not None
+        second = app.state.quota._rpc
+        assert second is not first
+        second.process.kill()
+        second.process.wait(timeout=2)
+        assert client.post("/api/quota/refresh").json()["status"] == "ready"
+        last = app.state.quota._rpc
+        assert last is not second
+        (fake_cli / "config.toml").write_text('cli_auth_credentials_store = "keyring"', encoding="utf-8")
+        assert client.post("/api/quota/refresh").json()["status"] == "ready"
+        assert app.state.quota._rpc is None
+
+    assert last.process.poll() is not None
+    assert not last.reader.is_alive()

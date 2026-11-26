@@ -24,6 +24,9 @@ export function QuotaSidebar() {
   useEffect(() => { dialog.current?.close?.(); setOpen(false); }, [quota?.reset_history_scope, quota?.status]);
   const ready = quota?.status === "ready";
   const windows = ready ? quota.windows || [] : [];
+  const ordinaryUsage = quota?.ordinary_usage_allowed;
+  const ordinaryUsageStatus = t(ordinaryUsage === true ? "quota:ordinaryUsageAvailable"
+    : ordinaryUsage === false ? "quota:ordinaryUsageRestricted" : "quota:ordinaryUsageUnknown");
   const limitReasons = ready
     ? [...new Set((quota.rate_limit_reached_types || []).map(type => limitMessages.get(type)).filter(Boolean))]
     : [];
@@ -53,8 +56,8 @@ export function QuotaSidebar() {
           const label = quotaWindowLabel(window);
           const reset = window.resets_at == null ? t("quota:resetTimeUnavailable") : t("quota:resetsAt", { time: formatDateTime(window.resets_at * 1000, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) });
           return <article className={`quota-window${remaining != null && remaining <= 20 ? " low" : ""}`} key={`${window.limit_id}-${window.slot}-${index}`}>
-            <div className="quota-window-heading"><p>{t("quota:remainingLabel", { window: label })}</p><strong>{remaining == null ? "—" : percent(remaining)}</strong></div>
-            {remaining != null && <progress max="100" value={remaining} aria-label={t("quota:remainingAccessibleLabel", { window: label, percent: percent(remaining) })} />}
+            <div className="quota-window-heading"><p>{label}</p><strong title={ordinaryUsageStatus}>{remaining == null ? "—" : percent(remaining)}</strong></div>
+            {remaining != null && <progress max="100" value={remaining} title={ordinaryUsageStatus} aria-label={t("quota:remainingAccessibleLabel", { window: label, percent: percent(remaining) })} />}
             <small title={window.resets_at == null ? reset : t("quota:resetsAt", { time: valueTime(window.resets_at * 1000) })}>{reset}</small>
           </article>;
         }) : <div className="quota-empty">{t("quota:quotaUnavailable")}</div>}

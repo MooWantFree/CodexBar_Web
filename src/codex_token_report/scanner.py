@@ -643,7 +643,7 @@ class SessionScanner:
         parsed = self._parse_file(path)
         return parsed.events, parsed.parse_errors
 
-    def scan(self) -> ScanResult:
+    def scan(self, *, incremental_tiers: bool = False) -> ScanResult:
         with self._lock:
             started = datetime.now(UTC)
             scan_started = perf_counter()
@@ -780,6 +780,7 @@ class SessionScanner:
                 source_path=trace.source_path,
                 coverage_start_utc=trace.coverage_start_utc,
                 coverage_end_utc=trace.coverage_end_utc,
+                incremental=incremental_tiers,
             )
             classified_at = perf_counter()
 
