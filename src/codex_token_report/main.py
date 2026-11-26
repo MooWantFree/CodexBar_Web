@@ -55,12 +55,15 @@ LOG_WATCH_RETRY_SECONDS = 5
 
 def _is_session_log_change(home: Path, change: Change, name: str) -> bool:
     path = Path(name)
-    if change == Change.deleted or not path.is_relative_to(home):
+    if not path.is_relative_to(home):
         return False
     relative = path.relative_to(home)
     if not relative.parts or relative.parts[0] not in SESSION_LOG_DIRECTORIES:
         return False
-    return path.suffix.lower() == ".jsonl" or (change == Change.added and path.is_dir())
+    return (
+        change == Change.deleted or path.suffix.lower() == ".jsonl"
+        or (change == Change.added and path.is_dir())
+    )
 
 
 def _validate_date(value: str | None, field: str) -> str | None:
@@ -305,6 +308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def run_scan(
         application: FastAPI, *, raise_errors: bool = False,
         watched_scanner: SessionScanner | None = None,
+        log_paths: list[Path] | None = None,
     ) -> ScanResult | None:
         async with scan_lock:
             if watched_scanner is not None and scanner is not watched_scanner:
@@ -317,7 +321,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
             try:
                 operation = scanner.scan if watched_scanner is None else partial(
-                    scanner.scan, incremental_tiers=True,
+                    scanner.scan, incremental_tiers=True, log_paths=log_paths,
                 )
                 result = await run_worker(operation)
             except Exception as exc:
@@ -338,6 +342,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
             if watched_scanner is None or (
                 result.scanned_files
+                or result.metadata_changed
                 or result.priority_trace.get("scanned_rows")
                 or result.priority_trace.get("reset")
             ):
@@ -397,8 +402,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if not changes and not home.is_dir():
                             raise FileNotFoundError(home)
                         if changes or catch_up:
-                            await run_scan(application, watched_scanner=watched_scanner)
-                            catch_up = False
+                            paths = [Path(name) for _, name in changes]
+                            whole_tree = catch_up or any(
+                                change == Change.deleted or Path(name).suffix.lower() != ".jsonl"
+                                or (change == Change.added and Path(name).is_dir())
+                                for change, name in changes
+                            )
+                            result = await run_scan(
+                                application, watched_scanner=watched_scanner,
+                                log_paths=None if whole_tree else paths,
+                            )
+                            # An interrupted batch gets one immediate full
+                            # reconciliation. Scheduled scans cover longer outages.
+                            catch_up = bool(changes) and (result is None or result.retry_required)
             except (OSError, RuntimeError):
                 if home.is_dir() and not log_directory_changed.is_set():
                     logging.getLogger(__name__).warning(

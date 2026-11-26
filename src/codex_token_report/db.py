@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS event_price_snapshots (
     captured_at TEXT NOT NULL,
     inferred INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS price_snapshot_pending (
+    event_id TEXT PRIMARY KEY
+);
+CREATE TRIGGER IF NOT EXISTS queue_price_snapshot_after_insert AFTER INSERT ON usage_events
+BEGIN
+    INSERT OR IGNORE INTO price_snapshot_pending(event_id) VALUES (NEW.event_id);
+END;
 CREATE INDEX IF NOT EXISTS idx_price_revision_time ON price_revisions(observed_at);
 CREATE TABLE IF NOT EXISTS session_titles (
     session_id TEXT PRIMARY KEY,
@@ -216,6 +223,19 @@ class Database:
             self._migrate_file_state(connection)
             self._migrate_trace_coverage(connection)
             self._migrate_priority_turn_ids(connection)
+            self._seed_price_snapshot_queue(connection)
+
+    @staticmethod
+    def _seed_price_snapshot_queue(connection: sqlite3.Connection) -> None:
+        initialized = connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('price_snapshot_queue_ready', '1')"
+        ).rowcount
+        if initialized:
+            connection.execute(
+                """INSERT OR IGNORE INTO price_snapshot_pending(event_id)
+                SELECT e.event_id FROM usage_events e LEFT JOIN event_price_snapshots s USING(event_id)
+                WHERE s.event_id IS NULL"""
+            )
 
     @staticmethod
     def _migrate_usage_events(connection: sqlite3.Connection) -> None:
@@ -1133,7 +1153,7 @@ class Database:
                     (observed_at, encoded),
                 )
 
-    def capture_price_snapshots(self) -> None:
+    def capture_price_snapshots(self, *, pending_only: bool = False) -> None:
         """Pin each request to our last observed price at its timestamp, once only.
 
         Older imports use the earliest available price and are explicitly inferred.
@@ -1141,8 +1161,15 @@ class Database:
         """
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM price_revisions LIMIT 1").fetchone() is None:
+                # A later price refresh can snapshot the outstanding events.
+                return
+            event_source = (
+                "price_snapshot_pending AS p CROSS JOIN usage_events AS e ON e.event_id = p.event_id"
+                if pending_only else "usage_events AS e"
+            )
             connection.execute(
-                """INSERT OR IGNORE INTO event_price_snapshots
+                f"""INSERT OR IGNORE INTO event_price_snapshots
                 (event_id, revision_id, captured_at, inferred)
                 SELECT e.event_id,
                     COALESCE((SELECT id FROM price_revisions
@@ -1152,10 +1179,11 @@ class Database:
                     ?, CASE WHEN julianday(e.timestamp_utc) <
                         (SELECT julianday(observed_at) FROM price_revisions ORDER BY id LIMIT 1)
                         THEN 1 ELSE 0 END
-                FROM usage_events e LEFT JOIN event_price_snapshots s USING(event_id)
-                WHERE s.event_id IS NULL AND EXISTS(SELECT 1 FROM price_revisions)""",
+                FROM {event_source} LEFT JOIN event_price_snapshots s ON s.event_id = e.event_id
+                WHERE s.event_id IS NULL""",
                 (datetime.now(UTC).isoformat(),),
             )
+            connection.execute("DELETE FROM price_snapshot_pending")
 
     def price_snapshot_data(self, event_ids: list[str]) -> tuple[dict, dict]:
         # Query the bounded selection in chunks to stay below SQLite's variable limit.
@@ -1187,18 +1215,19 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def save_session_titles(self, titles: dict[str, str]) -> None:
+    def save_session_titles(self, titles: dict[str, str]) -> bool:
         with self.connect() as connection:
-            connection.executemany(
+            return connection.executemany(
                 """INSERT INTO session_titles VALUES (?, ?) ON CONFLICT(session_id)
-                DO UPDATE SET title = excluded.title""", titles.items(),
-            )
+                DO UPDATE SET title = excluded.title
+                WHERE session_titles.title IS NOT excluded.title""", titles.items(),
+            ).rowcount > 0
 
     def session_titles(self) -> dict[str, str]:
         with self.connect() as connection:
             return dict(connection.execute("SELECT session_id, title FROM session_titles"))
 
-    def save_session_metadata(self, metadata: dict[str, dict[str, Any]]) -> None:
+    def save_session_metadata(self, metadata: dict[str, dict[str, Any]]) -> bool:
         rows = []
         for session_id, values in metadata.items():
             if not isinstance(session_id, str) or not session_id.strip():
@@ -1212,7 +1241,7 @@ class Database:
             is_subagent = not is_sidechat and bool(values.get("is_subagent") or parent)
             rows.append((session_id, parent, int(is_subagent), int(is_sidechat)))
         with self.connect() as connection:
-            connection.executemany(
+            return connection.executemany(
                 """
                 INSERT INTO session_metadata(
                     session_id, parent_session_id, is_subagent, is_sidechat
@@ -1225,9 +1254,16 @@ class Database:
                         WHEN MAX(session_metadata.is_sidechat, excluded.is_sidechat) = 1 THEN 0
                         ELSE MAX(session_metadata.is_subagent, excluded.is_subagent) END,
                     is_sidechat=MAX(session_metadata.is_sidechat, excluded.is_sidechat)
+                WHERE (session_metadata.parent_session_id, session_metadata.is_subagent,
+                       session_metadata.is_sidechat) IS NOT (
+                    COALESCE(session_metadata.parent_session_id, excluded.parent_session_id),
+                    CASE WHEN MAX(session_metadata.is_sidechat, excluded.is_sidechat) = 1 THEN 0
+                         ELSE MAX(session_metadata.is_subagent, excluded.is_subagent) END,
+                    MAX(session_metadata.is_sidechat, excluded.is_sidechat)
+                )
                 """,
                 rows,
-            )
+            ).rowcount > 0
 
     def session_metadata(self) -> dict[str, dict[str, Any]]:
         with self.connect() as connection:

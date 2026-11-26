@@ -111,6 +111,9 @@ macOS / Linux 为 `~/.local/share/codex-token-report/usage.sqlite3`. 可通过 `
 
 扫描跳过未变化的 JSONL, 对追加内容增量读取. 档位按现有证据重新计算, 仅写入分类、
 证据来源或计价模型发生变化的记录; 后到的 trace 和覆盖区间仍可修正历史分类.
+自动扫描通常只检查监听器报告的日志路径。目录变动、监听恢复或文件读到一半又变化时，
+会安排全量补扫。启动、手动和定时扫描也会检查整个目录。自动扫描的 `discovered_files`
+表示这次检查的文件数。
 
 `--scan-only`、`POST /api/scan` 的结果及报表中的 `last_scan` 包含 `duration_seconds`
 和 `timings_seconds`. 分阶段字段为 `discovery`（文件发现与检查点读取）、`session_files`

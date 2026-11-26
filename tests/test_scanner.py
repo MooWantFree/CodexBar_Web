@@ -535,6 +535,92 @@ def _usage_row(response_id: str, ordinal: int) -> dict:
     }
 
 
+def test_watched_paths_with_partial_line_and_missed_event_match_full_scan(tmp_path: Path) -> None:
+    scanner, database, rollout = _metadata_scanner(tmp_path, {"id": "main"}, usage=True)
+    reference = Database(tmp_path / "reference.sqlite3")
+    full = SessionScanner(codex_home=scanner.codex_home, database=reference, timezone="UTC")
+    other = rollout.with_name("other.jsonl")
+    other.write_text(_line(_usage_row("other-1", 3)) + "\n", encoding="utf-8")
+    for store in (database, reference):
+        store.record_price_revision({"test-price": 1}, "2026-09-19T00:00:00+00:00")
+    scanner.scan()
+    full.scan()
+
+    line = _line(_usage_row("response-2", 2)) + "\n"
+    split = len(line) // 2
+    with rollout.open("a", encoding="utf-8") as stream:
+        stream.write(line[:split])
+    partial = scanner.scan(log_paths=(rollout, rollout), incremental_tiers=True)
+    assert partial.discovered_files == 1
+    assert partial.stored_events == 0
+    assert database.fetch_events() == reference.fetch_events()
+    with rollout.open("a", encoding="utf-8") as stream:
+        stream.write(line[split:])
+    assert scanner.scan(log_paths=(rollout,), incremental_tiers=True).stored_events == 2
+    full.scan()
+    assert database.fetch_events() == reference.fetch_events()
+    assert len(database.fetch_events()) == 3
+
+    # The third write has no watch notification. The next full scan finds it.
+    with other.open("a", encoding="utf-8") as stream:
+        stream.write(_line(_usage_row("other-2", 4)) + "\n")
+    assert scanner.scan(log_paths=(rollout,), incremental_tiers=True).stored_events == 0
+    scanner.scan()
+    full.scan()
+    assert database.fetch_events() == reference.fetch_events()
+    ids = [event["event_id"] for event in database.fetch_events()]
+    assert len(ids) == 4
+    for store in (database, reference):
+        snapshots, _ = store.price_snapshot_data(ids)
+        assert set(snapshots) == set(ids)
+
+
+def test_file_changed_during_read_does_not_advance_checkpoint(tmp_path: Path, monkeypatch) -> None:
+    scanner, database, rollout = _metadata_scanner(tmp_path, {"id": "main"}, usage=True)
+    original = scanner._parse_file
+
+    def read_before_append(*args, **kwargs):
+        parsed = original(*args, **kwargs)
+        with rollout.open("a", encoding="utf-8") as stream:
+            stream.write(_line(_usage_row("response-2", 2)) + "\n")
+        return parsed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scanner, "_parse_file", read_before_append)
+        assert scanner.scan(log_paths=(rollout,), incremental_tiers=True).retry_required
+    assert database.get_file_state(str(rollout.resolve())) is None
+    assert not database.fetch_events()
+    assert scanner.scan().stored_events == 2
+
+
+def test_scoped_scans_reload_titles_and_wal_relationship_changes(tmp_path: Path, monkeypatch) -> None:
+    scanner, database, _ = _metadata_scanner(tmp_path, {"id": "parent"})
+    index = scanner.codex_home / "session_index.jsonl"
+    index.write_text(_line({"id": "child", "thread_name": "Original"}) + "\n", encoding="utf-8")
+    state_path = scanner.codex_home / "state_5.sqlite"
+    with closing(sqlite3.connect(state_path)) as source:
+        source.execute("PRAGMA journal_mode=WAL")
+        source.execute("CREATE TABLE threads(id TEXT, title TEXT, parent_thread_id TEXT)")
+        source.execute("INSERT INTO threads VALUES ('child', 'From state', NULL)")
+        source.commit()
+        assert scanner.scan().metadata_changed
+        assert database.session_titles()["child"] == "Original"
+
+        with monkeypatch.context() as patch:
+            def unexpected_write(_):
+                raise AssertionError("Unchanged metadata should not be imported again")
+            patch.setattr(database, "save_session_titles", unexpected_write)
+            assert scanner.scan(log_paths=(), incremental_tiers=True).metadata_changed is False
+
+        index.write_text(_line({"id": "child", "thread_name": "Updated"}) + "\n", encoding="utf-8")
+        assert scanner.scan(log_paths=(), incremental_tiers=True).metadata_changed
+        assert database.session_titles()["child"] == "Updated"
+        source.execute("UPDATE threads SET parent_thread_id = 'parent' WHERE id = 'child'")
+        source.commit()
+        assert scanner.scan(log_paths=(), incremental_tiers=True).metadata_changed
+        assert database.session_metadata()["child"]["parent_session_id"] == "parent"
+
+
 @pytest.mark.parametrize(
     ("copy_count", "same_filename"),
     [(2, False), (3, False), (2, True)],
