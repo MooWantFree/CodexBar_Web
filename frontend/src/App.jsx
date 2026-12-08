@@ -16,7 +16,7 @@ const routes = [
   {path: '/projects', title: "common:projectUsage", icon: '◇', component: ProjectsPage},
   {path: '/sessions', title: "common:sessionUsage", icon: '▤', component: SessionsPage},
   {path: '/resets', title: "common:resetHistory", icon: '↻', component: ResetsPage},
-  {path: '/quota-value', title: "common:quotaValueInUsd", icon: '≈', component: QuotaValuePage},
+  {path: '/quota-value', title: "common:quotaValue", icon: '≈', component: QuotaValuePage},
   {path: '/settings', title: "settings:settings", icon: '⚙', component: SettingsPage},
 ];
 

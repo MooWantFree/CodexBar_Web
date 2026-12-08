@@ -34,7 +34,7 @@
   "pricingBasis": "Pricing basis",
   "primaryQuotaWindow": "Primary quota window",
   "projectUsage": "Project usage",
-  "quotaValueInUsd": "Quota value in USD",
+  "quotaValue": "Quota value",
   "recalculateAtCurrentPrices": "Recalculate at current prices",
   "refreshPage": "Refresh page",
   "requestFailed": "Request failed ({{status}})",

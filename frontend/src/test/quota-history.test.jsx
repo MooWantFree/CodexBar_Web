@@ -48,6 +48,88 @@ beforeEach(() => {
 });
 
 describe("quota saved history", () => {
+  it("switches current, historical, and open reading estimates together without reloading them", async () => {
+    const row = { ...cycle, credit_estimate: {
+      used: 2000.2525, per_percent: 80.0101, full: 8001.01, remaining: 6000.7575,
+      from_percent: 5, observed_points: 20, public_credits: 1400.1, unpriced_calls: 1, parity_models: [],
+    } };
+    const fit = { plan_type: "plus", slot: "primary", window_minutes: 300, reference: "gpt-6.2-sol",
+      models: { "gpt-6.2-astra": { weight: 1.25, sample_points: 40 } } };
+    mockQuotaApis({ history: historyResponse([row]), detailCycle: row, value: {
+      status: "ready", fetched_at: savedAt, windows: [row], credit_fits: [fit],
+    } });
+    mount(<QuotaValuePage />, liveQuota, "/quota-value?price_mode=snapshot");
+    const dollars = screen.getByRole("tab", { name: "USD", selected: true });
+    const credits = screen.getByRole("tab", { name: "Credits", selected: false });
+    const panel = screen.getByRole("tabpanel", { name: "USD" });
+    expect(screen.getByRole("combobox", { name: "USD pricing basis" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "View readings" }));
+    fireEvent.click(await screen.findByText("Reading list"));
+    const list = document.querySelector(".quota-value-reading-list");
+    const sections = ["#quotaValueWindows", "#quotaValueHistoryTable", "#quotaValueObservationTable"]
+      .map(selector => within(panel.querySelector(selector)));
+    for (const section of sections) {
+      for (const value of ["$8.00", "$0.32", "$32.00", "$24.00"]) expect(section.getByText(value)).toBeTruthy();
+    }
+    expect(panel.textContent).not.toMatch(/credits/i);
+    const requestCount = fetch.mock.calls.length;
+
+    fireEvent.click(credits);
+    expect(screen.getByRole("tabpanel", { name: "Credits" })).toBe(panel);
+    expect(screen.getByRole("tab", { name: "Credits", selected: true })).toBe(credits);
+    expect(screen.getByTestId("location").textContent).toContain("price_mode=snapshot&unit=credit");
+    expect(screen.queryByRole("combobox", { name: "USD pricing basis" })).toBeNull();
+    expect(screen.getByText(/Your receipt shows the amount paid for purchased credits/)).toBeTruthy();
+    expect(panel.textContent).not.toContain("$");
+    const card = sections[0].getByRole("article", { name: "5-hour quota · Credits" });
+    const projections = [["Full window (public rates)", "7,000.5"], ["Full window (weighted)", "8,001.01"]];
+    expect([...card.querySelectorAll("dl > div")].slice(-2).map(metric => [
+      metric.querySelector("dt").textContent, metric.querySelector("dd").textContent,
+    ])).toEqual(projections);
+    for (const name of ["Quota value history · Credits", "Reading list · Credits"]) {
+      const table = within(panel).getByRole("table", { name });
+      const publicColumn = within(table).getByRole("columnheader", { name: projections[0][0] }).cellIndex;
+      expect(projections.map((_, i) => [
+        table.tHead.rows[0].cells[publicColumn + i].textContent,
+        table.tBodies[0].rows[0].cells[publicColumn + i].textContent,
+      ])).toEqual(projections);
+    }
+    for (const section of sections) {
+      for (const value of ["2,000.25", "80.01"]) expect(section.getByText(value)).toBeTruthy();
+    }
+    expect(panel.textContent).not.toContain("Remaining quota estimate");
+    fireEvent.click(sections[0].getByText("Equivalent credits and model weights"));
+    expect(sections[0].getByText("1.25×")).toBeTruthy();
+    expect(list.open).toBe(true);
+
+    fireEvent.keyDown(credits, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(dollars);
+    expect(screen.getByRole("tab", { name: "USD", selected: true })).toBe(dollars);
+    expect(screen.getByTestId("location").textContent).toBe("/quota-value?price_mode=snapshot");
+    expect(sections[2].getByText("$32.00")).toBeTruthy();
+    expect(panel.textContent).not.toMatch(/credits/i);
+    expect(list.open).toBe(true);
+    expect(fetch.mock.calls).toHaveLength(requestCount);
+  });
+
+  it("opens a credit link with saved and missing estimates, including a genuine zero", async () => {
+    const row = { ...cycle, used_percent: 0, credit_estimate: { used: 0, full: null, observed_points: 0 } };
+    const detailCycle = { ...cycle, credit_estimate: { public_credits: 8, observed_points: 0 } };
+    mockQuotaApis({ detailCycle, value: { status: "ready", saved: true, fetched_at: savedAt, windows: [row] } });
+    mount(<QuotaValuePage />, offlineQuota, "/quota-value?unit=credit");
+    const panel = screen.getByRole("tabpanel", { name: "Credits" });
+    await within(panel).findByText("0", { selector: "dd" });
+    expect(document.querySelector("#quotaValueWindows .quota-value-metrics").textContent).toContain("—");
+    const historyRow = (await screen.findByRole("button", { name: "View readings" })).closest("tr");
+    expect(within(historyRow).getAllByText("—")).toHaveLength(4);
+    fireEvent.click(within(historyRow).getByRole("button", { name: "View readings" }));
+    fireEvent.click(await screen.findByText("Reading list"));
+    const readings = screen.getByRole("table", { name: "Reading list · Credits" });
+    const publicColumn = within(readings).getByRole("columnheader", { name: "Full window (public rates)" }).cellIndex;
+    expect(readings.tBodies[0].rows[0].cells[publicColumn].textContent).toBe("—");
+    expect(panel.textContent).not.toContain("$");
+    expect(screen.getByText(/Last successful read at/).textContent).toContain("latest model weights");
+  });
   it.each([
     [true, "Included usage available"],
     [false, "Included usage restricted"],

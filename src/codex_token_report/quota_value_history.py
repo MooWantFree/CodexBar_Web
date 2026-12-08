@@ -7,6 +7,7 @@ from datetime import timedelta
 
 from .db import Database
 from .pricing_store import PricingStore
+from .quota_credits import QuotaCredits
 from .quota_history import BOUNDARY_TOLERANCE
 from .quota_value import _number, _recorded_start, _utc_time, build_quota_value_report
 
@@ -16,6 +17,7 @@ class QuotaValueHistory:
         self.database = database
         self.pricing = pricing
         self.timezone = timezone
+        self.credits = QuotaCredits(database)
 
     @staticmethod
     def _key(account_key: str) -> str | None:

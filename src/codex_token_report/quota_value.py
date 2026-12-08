@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from .credit_rates import credit_basis
 from .db import Database
 from .pricing_store import PricingStore
 from .quota_history import BOUNDARY_TOLERANCE
@@ -184,6 +185,7 @@ def build_quota_value_report(
             fast_standard_fallback=False,
         )["total"]
         row["total"] = total
+        row["credit_basis"] = credit_basis(selected)
         if row["used_percent"] == 0:
             row.update(status="no_usage", message="已消耗为 0%，无法据此外推每 1% 或整窗价值。")
         else:

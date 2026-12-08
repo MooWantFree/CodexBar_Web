@@ -7,6 +7,30 @@ import {LoadingStatus, UsageSkeleton, UsageTableSkeleton} from './UsageSkeleton'
 export function EmptyState({children = t("common:noData")}) { return <div className="empty-state">{children}</div>; }
 export function ErrorNotice({error}) { return error ? <p className="status-strip error-text" role="alert">{error.message || String(error)}</p> : null; }
 export function LoadingState() { return <><LoadingStatus loading/><UsageSkeleton className="usage-line-skeleton"/></>; }
+export function ViewTabs({id, label, options, value, onChange, panelId}) {
+  function navigate(event) {
+    const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'));
+    const index = tabs.indexOf(event.target);
+    let next;
+    switch (event.key) {
+      case 'Home': next = 0; break;
+      case 'End': next = tabs.length - 1; break;
+      case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+      case 'ArrowRight': next = (index + 1) % tabs.length; break;
+      default: return;
+    }
+    event.preventDefault();
+    tabs[next].focus();
+    onChange(options[next][0]);
+  }
+  return <div className="view-tabs" role="tablist" aria-label={label} onKeyDown={navigate}>
+    {options.map(([key, text]) => <button key={key} type="button" role="tab"
+      id={`${id}-tab-${key}`} aria-controls={panelId || `${id}-view-${key}`}
+      aria-selected={value === key} tabIndex={value === key ? 0 : -1} onClick={() => onChange(key)}>
+      {t(text)}
+    </button>)}
+  </div>;
+}
 export function Pager({page, pages, onPage, disabled = false, loading = false}) {
   return <div className="pager"><button className="button" disabled={disabled || loading || page <= 0} onClick={() => onPage(page - 1)}>{t("common:previous")}</button><span aria-live="polite">{loading ? <UsageSkeleton className="usage-inline-skeleton"/> : pages ? `${formatNumber(page + 1)} / ${formatNumber(pages)}` : '0 / 0'}</span><button className="button" disabled={disabled || loading || page + 1 >= pages} onClick={() => onPage(page + 1)}>{t("common:next")}</button></div>;
 }

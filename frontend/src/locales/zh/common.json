@@ -30,7 +30,7 @@
   "pricingBasis": "价格口径",
   "primaryQuotaWindow": "主额度窗口",
   "projectUsage": "项目用量",
-  "quotaValueInUsd": "额度等价美元",
+  "quotaValue": "额度换算",
   "recalculateAtCurrentPrices": "当前价格重算",
   "refreshPage": "刷新页面",
   "requestFailed": "请求失败（{{status}}）",
