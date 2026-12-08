@@ -128,6 +128,36 @@ def test_refresh_records_previous_cycle_percentage_and_spent_amount(history_app)
     assert old["observations"] == details["observations"]
 
 
+@pytest.mark.parametrize("price_mode", ["snapshot", "current"])
+def test_weekly_cycle_is_pinned_once_and_rolls_into_history(history_app, price_mode):
+    _, client, state, _, _ = history_app
+    url = f"/api/quota/value/history?price_mode={price_mode}&current_window_minutes=10080"
+    weekly = {**state["reading"]["windows"][0], "slot": "secondary", "window_minutes": 10080}
+    state["reading"]["windows"].append(weekly)
+    client.get("/api/quota")
+    first = client.get(url).json()
+    assert first["total"] == 1
+    previous_week = first["cycles"][0]
+    assert previous_week["is_current"] and previous_week["window_minutes"] == 10080
+
+    state["now"] = datetime.fromisoformat("2026-09-20T16:00:00+00:00")
+    state["reading"] = reading("2026-09-20T20:00:00+00:00")
+    state["reading"]["windows"].append({**weekly, "resets_at": epoch("2026-09-27T15:00:00+00:00")})
+    client.post("/api/quota/refresh")
+    first_page = client.get(f"{url}&limit=1").json()
+    assert first_page["total"] == 3 and first_page["has_more"]
+    current_week, = first_page["cycles"]
+    assert current_week["is_current"] and current_week["window_minutes"] == 10080
+    assert current_week["id"] != previous_week["id"]
+    rest = client.get(f"{url}&offset=1&limit=2").json()
+    assert rest["total"] == 3 and not rest["has_more"]
+    assert sorted(row["window_minutes"] for row in rest["cycles"]) == [300, 10080]
+    assert all(not row["is_current"] for row in rest["cycles"])
+    assert previous_week["id"] in {row["id"] for row in rest["cycles"]}
+    details = client.get(f"/api/quota/value/history/{current_week['id']}?price_mode={price_mode}").json()
+    assert details["observations"] == [current_week]
+
+
 def test_failed_reads_use_labelled_archive_and_account_changes_isolate_history(history_app):
     _, client, state, _, _ = history_app
     client.get("/api/quota")

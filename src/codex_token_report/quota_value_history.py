@@ -170,7 +170,7 @@ class QuotaValueHistory:
     def records(
         self, account_key: str, *, price_mode: str = "snapshot",
         offset: int = 0, limit: int = 20, current_quota: dict | None = None,
-        include_current: bool = True,
+        include_current: bool = True, current_window_minutes: int | None = None,
     ) -> dict:
         self._mode(price_mode)
         if (not isinstance(offset, int) or isinstance(offset, bool) or offset < 0
@@ -183,28 +183,38 @@ class QuotaValueHistory:
             return result
         with self.database.connect() as connection:
             current = self._current_ids(connection, key, current_quota)
-            excluded = tuple(sorted(current)) if not include_current else ()
-            exclude_sql = (
-                f" AND c.id NOT IN ({','.join('?' for _ in excluded)})" if excluded else ""
-            )
+            placeholders = ",".join("?" for _ in current)
+            is_current = f"id IN ({placeholders})" if current else "0"
+            cycle_params = (*sorted(current), key)
+            cycle_filter = ""
+            priority_order = ""
+            if not include_current:
+                cycle_filter = "WHERE NOT is_current"
+            elif current_window_minutes is not None:
+                cycle_filter = "WHERE NOT is_current OR window_minutes = ?"
+                cycle_params += (current_window_minutes,)
+                priority_order = "c.is_current DESC, "
+            visible_cycles = f"""WITH marked AS (
+                SELECT id, account_key, window_minutes, {is_current} AS is_current
+                FROM quota_value_cycles WHERE account_key = ?
+            ), visible AS (SELECT * FROM marked {cycle_filter})"""
             total = connection.execute(
-                f"""SELECT COUNT(DISTINCT c.id) FROM quota_value_cycles c
-                JOIN quota_value_observations o ON o.cycle_id = c.id AND o.account_key = c.account_key
-                WHERE c.account_key = ? AND o.price_mode = ?{exclude_sql}""",
-                (key, price_mode, *excluded),
+                f"""{visible_cycles} SELECT COUNT(*) FROM visible c WHERE EXISTS (
+                    SELECT 1 FROM quota_value_observations o WHERE o.cycle_id = c.id
+                    AND o.account_key = c.account_key AND o.price_mode = ?
+                )""", (*cycle_params, price_mode),
             ).fetchone()[0]
             rows = connection.execute(
-                f"""SELECT c.id AS cycle_id, o.payload_json,
+                f"""{visible_cycles} SELECT c.id AS cycle_id, o.payload_json,
                     (SELECT COUNT(*) FROM quota_value_observations n
                      WHERE n.cycle_id = c.id AND n.account_key = c.account_key
                        AND n.price_mode = ?) AS observation_count
-                FROM quota_value_cycles c JOIN quota_value_observations o ON o.id = (
+                FROM visible c JOIN quota_value_observations o ON o.id = (
                     SELECT n.id FROM quota_value_observations n
                     WHERE n.cycle_id = c.id AND n.account_key = c.account_key AND n.price_mode = ?
                     ORDER BY n.fetched_at DESC, n.id DESC LIMIT 1
-                ) WHERE c.account_key = ?{exclude_sql}
-                ORDER BY o.fetched_at DESC, c.id DESC LIMIT ? OFFSET ?""",
-                (price_mode, price_mode, key, *excluded, limit, offset),
+                ) ORDER BY {priority_order}o.fetched_at DESC, c.id DESC LIMIT ? OFFSET ?""",
+                (*cycle_params, price_mode, price_mode, limit, offset),
             ).fetchall()
         result.update(cycles=[self._public(row, current) for row in rows], total=total,
                       has_more=offset + len(rows) < total)

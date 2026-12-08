@@ -279,6 +279,17 @@ def test_cycle_pagination_sorts_by_snapshot_time_instead_of_insert_order(store):
     assert history.records(ALICE, offset=10)["cycles"] == []
 
 
+def test_current_week_precedes_history_with_a_newer_last_read(store):
+    _, _, history = store
+    week = {**quota()["windows"][0], "slot": "secondary", "window_minutes": 10080}
+    history.observe(ALICE, quota(windows=[week]))
+    history.observe(ALICE, quota(fetched="2026-09-20T13:00:00+00:00"))
+    live = quota(fetched="2026-09-20T14:00:00+00:00", windows=[week])
+    page = history.records(ALICE, current_quota=live, current_window_minutes=10080, limit=1)
+    assert page["total"] == 2 and page["has_more"]
+    assert page["cycles"][0]["is_current"] and page["cycles"][0]["fetched_at"] == FETCHED
+
+
 @pytest.mark.parametrize("price_mode", ["snapshot", "current"])
 def test_excluding_current_windows_filters_total_and_pages_before_pagination(store, price_mode):
     _, _, history = store
