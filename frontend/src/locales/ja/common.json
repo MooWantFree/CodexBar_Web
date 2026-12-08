@@ -30,7 +30,7 @@
   "pricingBasis": "料金の基準",
   "primaryQuotaWindow": "主要クォータ枠",
   "projectUsage": "プロジェクトの使用量",
-  "quotaValueInUsd": "利用枠のドル換算",
+  "quotaValue": "利用枠の換算",
   "recalculateAtCurrentPrices": "現在の料金で再計算",
   "refreshPage": "再読み込み",
   "requestFailed": "リクエストに失敗しました（{{status}}）",

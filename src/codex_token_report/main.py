@@ -835,6 +835,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 report.update({name: snapshot.get(name) for name in (
                     "history_mode", "history_label", "history_fetched_at",
                 )})
+                report = service.live_credit_values(snapshot, report)
             return report
 
         report = await quota_operation(value_report)

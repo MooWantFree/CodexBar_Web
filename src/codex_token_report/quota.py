@@ -565,11 +565,13 @@ class QuotaService:
                     "cycles": [], "total": 0, "offset": offset, "limit": limit,
                     "has_more": False,
                 }
-            return {**self.value_history.records(
+            report = self.value_history.records(
                 self._history_account_key, price_mode=price_mode, offset=offset, limit=limit,
                 current_quota=self.cached, include_current=include_current,
                 current_window_minutes=current_window_minutes,
-            ), **self._history_context()}
+            )
+            return {**self.value_history.credits.enrich(self._history_account_key, report),
+                    **self._history_context()}
 
     def value_observations(self, cycle_id: int, *, price_mode: str = "snapshot") -> dict | None:
         with self.lock:
@@ -581,7 +583,13 @@ class QuotaService:
                 self._history_account_key, cycle_id, price_mode=price_mode,
                 current_quota=self.cached,
             )
-            return {**result, **self._history_context()} if result else None
+            return {**self.value_history.credits.enrich(self._history_account_key, result),
+                    **self._history_context()} if result else None
+
+    def live_credit_values(self, snapshot: dict, report: dict) -> dict:
+        with self.lock:
+            key = self._active_account_key if snapshot is self.cached else None
+        return self.value_history.credits.enrich(key, report) if self.value_history else report
 
     def _history_context(self) -> dict:
         return {name: (self.cached or {}).get(name) for name in (
@@ -596,4 +604,5 @@ class QuotaService:
             if self.cached.get("status") == "ready":
                 return None
             result = self.value_history.latest_report(self._history_account_key, price_mode=price_mode)
-            return {**result, **self._history_context(), "saved": True} if result else None
+            return {**self.value_history.credits.enrich(self._history_account_key, result),
+                    **self._history_context(), "saved": True} if result else None

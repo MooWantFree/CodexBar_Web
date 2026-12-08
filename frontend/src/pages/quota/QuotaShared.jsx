@@ -17,8 +17,8 @@ export function historyContext(quota) {
       : t("quota:savedHistory", { account });
 }
 
-export function HistoryNotice({ quota }) {
+export function HistoryNotice({ quota, summaryKey = "quota:offlineReadSummary" }) {
   if (!historyAvailable(quota) || (quota.status === "ready" && quota.history_mode !== "offline")) return null;
-  return <div className="reset-selection unknown" role="status"><div><strong>{historyContext(quota)}</strong><br />{t("quota:offlineReadSummary", { time: valueTime(quota.history_fetched_at || quota.fetched_at) })}</div></div>;
+  return <div className="reset-selection unknown" role="status"><div><strong>{historyContext(quota)}</strong><br />{t(summaryKey, { time: valueTime(quota.history_fetched_at || quota.fetched_at) })}</div></div>;
 }
 

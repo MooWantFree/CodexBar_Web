@@ -229,13 +229,13 @@ input[type="date"], select { color: var(--text); border: 1px solid var(--border)
 
 .fine-print { color: var(--muted); font-size: 11px; line-height: 1.65; }
 .source-link { color: var(--blue); font-size: 11px; text-decoration: none; }.source-link:hover { text-decoration: underline; }
-.pricing-heading, .pricing-heading-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.pricing-heading, .pricing-heading-tabs, .quota-value-heading-units { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
 .pricing-heading { justify-content: space-between; }
 .pricing-heading h2 { margin: 0; }
-.pricing-tabs { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
-.pricing-tabs button { min-height: 28px; padding: 4px 11px; color: var(--muted); border: 1px solid transparent; border-radius: 6px; background: transparent; font-size: 12px; font-weight: 600; cursor: pointer; }
-.pricing-tabs button:hover { color: var(--text); }
-.pricing-tabs button[aria-selected="true"] { color: #175fae; border-color: var(--border); background: var(--surface); box-shadow: 0 1px 3px rgba(23,32,51,.07); }
+.view-tabs { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.view-tabs button { min-height: 28px; padding: 4px 11px; color: var(--muted); border: 1px solid transparent; border-radius: 6px; background: transparent; font-size: 12px; font-weight: 600; cursor: pointer; }
+.view-tabs button:hover { color: var(--text); }
+.view-tabs button[aria-selected="true"] { color: #175fae; border-color: var(--border); background: var(--surface); box-shadow: 0 1px 3px rgba(23,32,51,.07); }
 .pricing-meta { display: flex; flex-wrap: wrap; gap: 5px 16px; align-items: center; padding-block: 9px; }
 .pricing-meta p { margin: 0; }
 .pricing-meta > .source-link { margin-inline-start: auto; }
@@ -347,10 +347,11 @@ th:first-child, td:first-child { text-align: left; } tbody tr:hover { background
 .reset-note { margin: 20px 0 0; padding-top: 15px; border-top: 1px solid var(--border); }
 .quota-value-intro, .quota-value-card { padding: 24px; margin-top: 18px; }
 .quota-value-intro .fine-print:last-child, .quota-value-card .fine-print:last-child { margin-bottom: 0; }
-.quota-value-heading { flex-wrap: wrap; gap: 16px; }
+.quota-value-heading { flex-wrap: wrap; align-items: center; gap: 16px; }
 .quota-value-intro > .panel-heading { margin-bottom: 0; }
 .quota-value-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
 .quota-value-window-title { position: relative; display: flex; align-items: center; gap: 8px; }
+.quota-estimate-unit { color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .quota-value-tooltip { position: relative; width: fit-content; }
 .quota-value-window-help { position: static; }
 .quota-value-tooltip-trigger { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: help; }
@@ -360,7 +361,12 @@ th:first-child, td:first-child { text-align: left; } tbody tr:hover { background
 .quota-value-tooltip-content p:last-child { margin-bottom: 0; }
 .quota-value-range { display: flex; flex-wrap: wrap; gap: 12px 28px; padding: 0 0 20px; color: var(--muted); font-size: 11px; }
 .quota-value-range strong { display: block; margin-top: 5px; color: var(--text); font-weight: 500; }
-.quota-value-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 0; }
+.quota-value-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.quota-value-unit-note { margin: 12px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.quota-credit-weights { margin: 12px 0; font-size: 13px; }
+.quota-credit-weights summary { cursor: pointer; width: fit-content; }
+.quota-credit-weights p { color: var(--muted); }
+.quota-credit-weights table { width: auto; font-variant-numeric: tabular-nums; }
 .quota-value-metrics div { padding: 16px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
 .quota-value-metrics dt { color: var(--muted); font-size: 11px; }
 .quota-value-metrics dd { margin: 12px 0 8px; color: var(--blue); font-size: clamp(18px, 2vw, 27px); font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -486,5 +492,5 @@ code { color: #53647c; }
 }
 @media (pointer: coarse) {
   .settings-input, .settings-control-actions .button, .pricing-heading > .button,
-  .pricing-tabs button, .pricing-table input, .price-actions .button { min-height: 44px; }
+  .view-tabs button, .pricing-table input, .price-actions .button { min-height: 44px; }
 }

@@ -5,7 +5,7 @@ import { apiDelete, apiGet, apiPost, apiPut } from "../../lib/api";
 import { t } from "../../lib/i18n";
 
 import { formatDateTime, formatNumber } from "../../lib/format";
-import { ErrorNotice } from "../../components/Shared";
+import { ErrorNotice, ViewTabs } from "../../components/Shared";
 import { LoadingStatus, UsageSkeleton, UsageTableSkeleton } from "../../components/UsageSkeleton";
 import { valueTime } from "../quota/QuotaShared";
 
@@ -141,29 +141,12 @@ export function PricingPage() {
   const initialLoading = pricing.isPending && !data;
   const loading = pricing.isFetching || refresh.isPending;
   const status = refresh.isPending ? t("pricing:fetchingPrices") : notice?.message || (data?.refresh_error ? t("pricing:somePricesCouldNotBeRefreshed", { error: systemMessage(data.refresh_error) }) : initialLoading ? t("pricing:readingLocalPrices") : "");
-  function switchView(event) {
-    let next;
-    if (event.key === "Home") next = "prices";
-    else if (event.key === "End") next = "multipliers";
-    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      next = view === "prices" ? "multipliers" : "prices";
-    } else return;
-    event.preventDefault();
-    setView(next);
-    event.currentTarget.querySelector(`#pricing-tab-${next}`).focus();
-  }
 
   return <section className="panel price-panel pricing-panel" aria-labelledby="pricingHeading" data-page="pricing">
     <div className="pricing-heading">
       <div className="pricing-heading-tabs">
         <h2 id="pricingHeading">{t("pricing:pricing")}</h2>
-        <div className="pricing-tabs" role="tablist" aria-labelledby="pricingHeading" onKeyDown={switchView}>
-          {priceViews.map(([key, label]) => <button key={key} type="button" role="tab"
-            id={`pricing-tab-${key}`} aria-controls={`pricing-view-${key}`}
-            aria-selected={view === key} tabIndex={view === key ? 0 : -1} onClick={() => setView(key)}>
-            {t(label)}
-          </button>)}
-        </div>
+        <ViewTabs id="pricing" label={t("pricing:pricing")} options={priceViews} value={view} onChange={setView} />
       </div>
       <button type="button" id="refreshPricingButton" className="button" disabled={initialLoading || refresh.isPending}
         onClick={() => { setNotice(null); refresh.mutate(); }}>

@@ -47,7 +47,7 @@ uv run codex-token-report --port 8765 --tray
 
 ![会话用量: 示例会话排行与父子会话](docs/screenshots/sessions.jpg)
 
-额度等价美元与保存的周期历史:
+在额度换算页标题右侧选择「美元」或「credit」，当前周期、历史周期和读数明细会一起切换。在 credit 视图展开「等价 credit 与模型权重」可查看本账号的拟合结果。
 
 ![额度等价美元: 周期换算与保存的历史读数](docs/screenshots/quota-value.jpg)
 
