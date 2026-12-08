@@ -377,6 +377,10 @@ th:first-child, td:first-child { text-align: left; } tbody tr:hover { background
 .quota-value-primary { color: var(--blue); font-size: 13px; font-weight: 700; }
 th.quota-value-primary { color: var(--muted); font-size: 11px; }
 #quotaValueHistoryTable tr.selected { background: #eef6ff; }
+#quotaValueHistoryTable tr[aria-current="time"] { --blue: #175fae; --muted: #52645c; background: #edf8f2; }
+#quotaValueHistoryTable tr[aria-current="time"].selected { background: #dcefe3; }
+#quotaValueHistoryTable tr[aria-current="time"] td:first-child { border-inline-start: 3px solid var(--green); }
+.quota-value-current-label { display: inline-block; margin-inline-start: 6px; padding: 2px 6px; border-radius: 4px; background: #286a49; color: white; font-size: 10px; font-weight: 600; }
 .quota-value-history-detail { scroll-margin-top: 16px; }
 .quota-usage-chart { margin: 20px 0; }
 .quota-usage-chart figcaption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 20px; margin-bottom: 12px; color: var(--muted); font-size: 12px; }

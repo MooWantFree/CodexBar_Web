@@ -32,9 +32,9 @@ function mount(children, quota = offlineQuota, pathname = "/quota-value") {
   const result = render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[pathname]}><DashboardProvider config={config}>{children}<LocationProbe /></DashboardProvider></MemoryRouter></QueryClientProvider>);
   return { ...result, client };
 }
-function mockQuotaApis({ history = historyResponse([cycle]), value = { status: "ready", saved: true, fetched_at: savedAt, price_mode: "snapshot", windows: [cycle] } } = {}) {
+function mockQuotaApis({ history = historyResponse([cycle]), detailCycle = cycle, value = { status: "ready", saved: true, fetched_at: savedAt, price_mode: "snapshot", windows: [cycle] } } = {}) {
   vi.stubGlobal("fetch", vi.fn(async path => {
-    if (path.startsWith("/api/quota/value/history/")) return response({ status: "ready", cycle, observations: [cycle] });
+    if (path.startsWith("/api/quota/value/history/")) return response({ status: "ready", cycle: detailCycle, observations: [detailCycle] });
     if (path.startsWith("/api/quota/value/history?")) return response(history);
     if (path.startsWith("/api/quota/value?")) return response(value);
     throw new Error(`Unexpected API request: ${path}`);
@@ -72,26 +72,37 @@ describe("quota saved history", () => {
     expect(screen.getByText("Workspace credits are depleted.").closest("[role=status]")).toBeTruthy();
   });
 
-  it("requests historical cycles and hides current rows while keeping current conversion cards", async () => {
+  it("highlights the current weekly cycle and opens its readings alongside past cycles", async () => {
+    const currentWeek = { ...currentCycle, id: 3, slot: "secondary", window_minutes: 10080 };
     const historical = { ...cycle, total: { ...cycle.total, api_usd_known: 4 } };
     mockQuotaApis({
-      history: historyResponse([currentCycle, historical]),
-      value: { status: "ready", fetched_at: savedAt, price_mode: "snapshot", windows: [currentCycle] },
+      history: historyResponse([currentCycle, currentWeek, historical]),
+      detailCycle: currentWeek,
+      value: { status: "ready", fetched_at: savedAt, price_mode: "snapshot", windows: [currentCycle, currentWeek] },
     });
     mount(<QuotaValuePage />, liveQuota);
-    await screen.findByText("View readings");
+    const historyTable = within(document.querySelector("#quotaValueHistoryTable"));
+    const weeklyRow = (await historyTable.findByText("Current cycle")).closest("tr");
     const historyRequest = globalThis.fetch.mock.calls.find(([path]) => path.startsWith("/api/quota/value/history?"))[0];
     const params = new URLSearchParams(historyRequest.split("?")[1]);
-    expect(params.get("include_current")).toBe("false");
+    expect(params.get("current_window_minutes")).toBe("10080");
     expect(params.get("price_mode")).toBe("snapshot");
     expect(params.get("offset")).toBe("0");
     expect(params.get("limit")).toBe("20");
-    expect(document.querySelectorAll("#quotaValueHistoryTable tr")).toHaveLength(1);
-    expect(document.querySelector("#quotaValueHistoryTable").textContent).toContain("$4");
-    expect(document.querySelector("#quotaValueHistoryTable").textContent).not.toContain("$8");
-    expect(document.querySelector("#quotaValueHistoryTable").textContent).not.toContain("Current cycle");
+    const rows = historyTable.getAllByRole("row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toBe(weeklyRow);
+    expect(weeklyRow.getAttribute("aria-current")).toBe("time");
+    expect(weeklyRow.textContent).toContain("Weekly quota");
+    expect(rows[1].hasAttribute("aria-current")).toBe(false);
+    expect(rows[1].textContent).toContain("$4");
     expect(document.querySelector("#quotaValueTitle").textContent).toBe("Current cycle conversion");
     expect(document.querySelector("#quotaValueWindows").textContent).toContain("$8");
+    fireEvent.click(within(weeklyRow).getByRole("button", { name: "View readings" }));
+    await waitFor(() => expect(document.querySelector("#quotaValueHistoryDetailStatus")?.textContent).toContain("Current cycle"));
+    expect(weeklyRow.getAttribute("aria-current")).toBe("time");
+    fireEvent.click(screen.getByText("Reading list"));
+    expect(document.querySelector("#quotaValueObservationTable").textContent).toContain("$8");
   });
 
   it("hides stale live percentages while showing immutable offline amounts and cycle details", async () => {

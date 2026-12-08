@@ -11,6 +11,7 @@ import { LoadingStatus, UsageSkeleton, UsageTableSkeleton } from "../../componen
 import { HistoryNotice, historyContext, planLabel, valueTime, percent, valueMoney } from "./QuotaShared";
 import { QuotaUsageChart } from "./QuotaUsageChart";
 
+const weeklyWindowMinutes = 7 * 24 * 60;
 const conversionNotes = [
   "quota:conversionFormula",
   "quota:conversionLimitations",
@@ -48,7 +49,7 @@ function QuotaValueCard({ window, report, saved }) {
   const partial = total?.unknown_price_calls > 0;
   const coverage = total ? t("quota:callsTokens", { count: Number(total.calls) || 0, tokens: formatNumber(total.total_tokens), coverage: partial ? t("quota:unpricedCalls", { count: Number(total.unknown_price_calls) }) : t("quota:completePricing") }) : t("quota:noCallSamplesForConversion");
   return <article className="panel quota-value-card">
-    <div className="panel-heading"><div className="quota-value-window-title"><h2>{quotaWindowLabel(window)}</h2>{window.window_minutes === 10080 && <QuotaValueTooltip label={t("quota:conversionBasis")} paragraphs={conversionNotes.map(note => t(note))} />}</div><span className={`reset-badge${window.cycle_start_estimated ? " estimated" : ""}`}>{t(window.cycle_start_at ? window.cycle_start_estimated ? "quota:estimatedStart" : "quota:confirmedStart" : "quota:unknownStart")}</span></div>
+    <div className="panel-heading"><div className="quota-value-window-title"><h2>{quotaWindowLabel(window)}</h2>{window.window_minutes === weeklyWindowMinutes && <QuotaValueTooltip label={t("quota:conversionBasis")} paragraphs={conversionNotes.map(note => t(note))} />}</div><span className={`reset-badge${window.cycle_start_estimated ? " estimated" : ""}`}>{t(window.cycle_start_at ? window.cycle_start_estimated ? "quota:estimatedStart" : "quota:confirmedStart" : "quota:unknownStart")}</span></div>
     <div className="quota-value-range"><span>{t("quota:cycleStart")} <strong>{valueTime(window.cycle_start_at)}</strong></span><span>{t("quota:reportingCutoffTime")} <strong>{valueTime(report.fetched_at)}</strong></span><span>{t(saved ? "quota:scheduledResetAtThatReading" : "quota:nextReset")} <strong>{valueTime(window.resets_at)}</strong></span></div>
     <dl className="quota-value-metrics">
       <div><dt>{t("quota:quotaUsedDuringThePeriod")}</dt><dd>{percent(window.used_percent)}</dd>{saved && <small>{t("quota:savedQuotaReading")}</small>}</div>
@@ -95,7 +96,7 @@ export function QuotaValuePage() {
     return report;
   } });
   const history = useQuery({ queryKey: ["quota-value-history", scope, mode, version, page], enabled, queryFn: async ({ signal }) => {
-    const report = await apiGet(`/api/quota/value/history?${new URLSearchParams({ price_mode: mode, offset: page * 20, limit: 20, include_current: false })}`, { signal });
+    const report = await apiGet(`/api/quota/value/history?${new URLSearchParams({ price_mode: mode, offset: page * 20, limit: 20, current_window_minutes: weeklyWindowMinutes })}`, { signal });
     if (!report || !Array.isArray(report.cycles)) throw compatibilityError();
     return report;
   } });
@@ -134,7 +135,7 @@ export function QuotaValuePage() {
   if (quota?.archive_status === "error" || report?.archive_status === "error") status += ` · ${t("quota:readingArchiveError")}`;
   if (quota?.value_history_status === "error" || report?.value_history_status === "error") status += ` · ${t("quota:quotaValueHistoryCouldNotBeSaved")}`;
   const displayedPage = historyReport?.status === "ready" ? Math.floor(historyReport.offset / 20) : page;
-  const cycles = historyReport?.status === "ready" ? historyReport.cycles.filter(cycle => !cycle.is_current) : [];
+  const cycles = historyReport?.status === "ready" ? historyReport.cycles.filter(cycle => !cycle.is_current || cycle.window_minutes === weeklyWindowMinutes) : [];
   async function refresh() {
     if (busy) return;
     setRefreshing(true); setActionError(null); setSelection(null); setPage(0);
@@ -162,8 +163,12 @@ export function QuotaValuePage() {
       <ErrorNotice error={history.error} />
       <div className="table-wrap quota-value-history-table-wrap"><table className="quota-value-history-table"><thead><tr>{historyHeaders.map(header => <th scope="col" key={header} className={header === "quota:fullQuotaEstimate" ? "quota-value-primary" : undefined}>{t(header)}</th>)}</tr></thead><tbody id="quotaValueHistoryTable">{historyLoading ? <UsageTableSkeleton columns={historyHeaders.length} /> : cycles.map(cycle => {
         const selected = cycle.id === selectedID;
-        return <tr key={cycle.id} className={selected ? "selected" : undefined}>
-          <td><strong>{quotaWindowLabel(cycle)}</strong><small>{planLabel(cycle)}</small></td>
+        const currentWeek = cycle.is_current && quota?.status === "ready";
+        return <tr key={cycle.id} className={selected ? "selected" : undefined} aria-current={currentWeek ? "time" : undefined}>
+          <td>
+            <strong>{quotaWindowLabel(cycle)} {currentWeek && <span className="quota-value-current-label">{t("quota:currentCycle")}</span>}</strong>
+            <small>{planLabel(cycle)}</small>
+          </td>
           <td>{valueTime(cycle.cycle_start_at)}</td>
           <td className="quota-value-primary">{percent(cycle.used_percent)}</td>
           <td className="quota-value-primary">{valueMoney(cycle.total?.api_usd_known)}</td>

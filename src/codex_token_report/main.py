@@ -847,11 +847,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         price_mode: Literal["current", "snapshot"] = Query(default="snapshot"),
         offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=100),
         include_current: bool = Query(default=True),
+        current_window_minutes: int | None = Query(
+            default=None, gt=0, description="Show current cycles of this duration first, followed by history.",
+        ),
     ) -> dict:
         try:
             return await quota_operation(
                 "value_records", price_mode=price_mode, offset=offset, limit=limit,
-                include_current=include_current,
+                include_current=include_current, current_window_minutes=current_window_minutes,
             )
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=503, detail="额度历史读取失败，请稍后重试。") from exc
