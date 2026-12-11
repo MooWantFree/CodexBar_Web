@@ -37,13 +37,16 @@ def published_fast_rates():
 
 @pytest.fixture(autouse=True)
 def isolate_quota_rpc(monkeypatch):
-    command = quota._codex_command
+    def disabled_commands():
+        return [["test-codex"]]
+
+    monkeypatch.setattr(quota, "_codex_commands", disabled_commands)
     enter = quota.CodexRPC.__enter__
 
     def mocked_enter(self):
         # Explicit fake CLI tests replace the command; ordinary lifespan tests
         # must never launch a real client or query the developer's account.
-        if quota._codex_command is command:
+        if quota._codex_commands is disabled_commands:
             raise quota.QuotaError("Quota RPC is disabled in tests")
         return enter(self)
 

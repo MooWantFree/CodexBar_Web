@@ -15,12 +15,13 @@ from codex_token_report.quota import (
     CodexRPC,
     QuotaError,
     QuotaService,
-    _codex_command,
+    _codex_commands,
     _desktop_codex_candidates,
     normalize_quota,
 )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows desktop installation")
 def test_desktop_cli_discovery_skips_empty_versions_and_sorts_by_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -48,12 +49,12 @@ def test_cli_resolves_without_path_and_detects_desktop_update(
     executable.parent.mkdir(parents=True)
     executable.write_bytes(b"test")
     os.utime(executable, (10, 10))
-    assert _codex_command() == [str(executable)]
+    assert _codex_commands() == [[str(executable)]]
     updated = executable.parent.parent / "second/codex.exe"
     updated.parent.mkdir()
     updated.write_bytes(b"test")
     os.utime(updated, (20, 20))
-    assert _codex_command() == [str(updated)]
+    assert _codex_commands() == [[str(updated)], [str(executable)]]
 
 
 def test_configured_cli_takes_precedence_and_reports_bad_paths(
@@ -63,10 +64,10 @@ def test_configured_cli_takes_precedence_and_reports_bad_paths(
     executable.parent.mkdir()
     executable.write_bytes(b"test")
     monkeypatch.setenv("CODEX_TOKEN_REPORT_CODEX_BIN", f'"{executable}"')
-    assert _codex_command() == [str(executable)]
+    assert _codex_commands() == [[str(executable)]]
     monkeypatch.setenv("CODEX_TOKEN_REPORT_CODEX_BIN", str(tmp_path / "missing.exe"))
     with pytest.raises(QuotaError, match="文件不存在"):
-        _codex_command()
+        _codex_commands()
 
 
 def test_cli_reports_missing_only_when_no_installation_found(
@@ -76,7 +77,99 @@ def test_cli_reports_missing_only_when_no_installation_found(
     monkeypatch.setattr("codex_token_report.quota.shutil.which", lambda _: None)
     monkeypatch.setattr("codex_token_report.quota._desktop_codex_candidates", list)
     with pytest.raises(QuotaError, match="未找到 Codex CLI"):
-        _codex_command()
+        _codex_commands()
+
+
+def test_discovery_ranks_and_caches_protocol_support(tmp_path, monkeypatch):
+    cli, desktop = (tmp_path / name for name in ("codex", "desktop-codex"))
+    for binary in (cli, desktop):
+        binary.write_bytes(b"binary")
+    monkeypatch.delenv("CODEX_TOKEN_REPORT_CODEX_BIN", raising=False)
+    monkeypatch.setattr("codex_token_report.quota.shutil.which", lambda _: str(cli))
+    monkeypatch.setattr("codex_token_report.quota._desktop_codex_candidates", lambda: [desktop])
+    probes = []
+
+    def generate_schema(args, **kwargs):
+        binary = Path(args[0])
+        probes.append(binary)
+        schema = {"properties": {"rateLimitResetCredits": {}}}
+        if binary == desktop or cli.stat().st_size > 6:
+            schema["definitions"] = {"RateLimitResetCreditsSummary": {"properties": {"credits": {}}}}
+        directory = Path(args[-1]) / "v2"
+        directory.mkdir()
+        (directory / "GetAccountRateLimitsResponse.json").write_text(json.dumps(schema))
+
+    monkeypatch.setattr("codex_token_report.quota.subprocess.run", generate_schema)
+    assert _codex_commands() == [[str(desktop)], [str(cli)]]
+    assert _codex_commands() == [[str(desktop)], [str(cli)]]
+    assert probes == [cli, desktop]
+    cli.write_bytes(b"upgraded binary")
+    assert _codex_commands() == [[str(cli)], [str(desktop)]]
+    assert probes == [cli, desktop, cli]
+
+
+def test_discovers_macos_user_app_without_path(tmp_path, monkeypatch):
+    binary = tmp_path / "Applications/Codex.app/Contents/Resources/codex"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o755)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert binary in _desktop_codex_candidates()
+
+
+def test_one_cli_uses_no_schema_probe(tmp_path, monkeypatch):
+    cli = tmp_path / "codex"
+    cli.touch()
+    monkeypatch.delenv("CODEX_TOKEN_REPORT_CODEX_BIN", raising=False)
+    monkeypatch.setattr("codex_token_report.quota.shutil.which", lambda _: str(cli))
+    monkeypatch.setattr("codex_token_report.quota._desktop_codex_candidates", list)
+    monkeypatch.setattr("codex_token_report.quota._reset_protocol_support",
+                        lambda *_: pytest.fail("unnecessary schema probe"))
+    assert _codex_commands() == [[str(cli)]]
+
+
+@pytest.mark.parametrize(("alternate_key", "expected"), [("account-a", 2), ("account-b", None)])
+def test_auto_selection_uses_live_same_account_data_and_caches_choice(
+    tmp_path, monkeypatch, alternate_key, expected,
+):
+    service = QuotaService(tmp_path)
+    calls = []
+    monkeypatch.setattr("codex_token_report.quota._codex_commands", lambda: [["cli"], ["desktop"]])
+
+    def read(command):
+        calls.append(command[0])
+        if command == ["cli"]:
+            return {**normalize_quota({}, {}), "_account_key": "account-a"}
+        data = {"availableCount": 2, "credits": [{"status": "available", "expiresAt": 1800000000}]}
+        return {**normalize_quota({}, {"rateLimitResetCredits": data}), "_account_key": alternate_key}
+
+    monkeypatch.setattr(service, "_read_command", read)
+    assert service._fetch()["reset_credits_available"] == expected
+    assert calls == ["cli", "desktop"]
+    calls.clear()
+    assert service._fetch()["reset_credits_available"] == expected
+    assert calls == (["desktop"] if expected else ["cli"])
+
+
+def test_broken_candidate_falls_back_to_basic_quota(tmp_path, monkeypatch):
+    service = QuotaService(tmp_path)
+    monkeypatch.setattr("codex_token_report.quota._codex_commands", lambda: [["broken"], ["basic"]])
+
+    def read(command):
+        if command == ["broken"]:
+            raise QuotaError("Cannot start")
+        return normalize_quota({}, {"rateLimits": {"primary": {"usedPercent": 25}}})
+
+    monkeypatch.setattr(service, "_read_command", read)
+    result = service.read()
+    assert result["windows"][0]["remaining_percent"] == 75
+    assert result["reset_credits_available"] is None
+
+
+@pytest.mark.parametrize("raw_count", [-1, 1.5, True, "unknown"])
+def test_invalid_reset_count_remains_unknown(raw_count):
+    result = normalize_quota({}, {"rateLimitResetCredits": {"availableCount": raw_count}})
+    assert result["reset_credits_available"] is None
 
 
 def test_multiple_buckets_plan_precedence_and_credits() -> None:
@@ -197,7 +290,7 @@ for line in sys.stdin:
     else:
         print(json.dumps({"id": message["id"], "result": result}), flush=True)
 ''', encoding="utf-8")
-    monkeypatch.setattr("codex_token_report.quota._codex_command", lambda: [sys.executable, str(script)])
+    monkeypatch.setattr("codex_token_report.quota._codex_commands", lambda: [[sys.executable, str(script)]])
     return tmp_path
 
 
@@ -232,7 +325,7 @@ def test_rpc_startup_failure_stops_child(
     fake_cli: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     monkeypatch.setenv("QUOTA_TEST_MODE", mode)
-    rpc = CodexRPC(fake_cli, timeout=0.2)
+    rpc = CodexRPC(fake_cli, timeout=0.2, command=[sys.executable, str(fake_cli / "fake_cli.py")])
     started = time.monotonic()
     with pytest.raises(QuotaError), rpc:
         pass

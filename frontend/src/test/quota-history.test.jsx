@@ -368,6 +368,31 @@ describe("quota controls", () => {
     expect(params.get("end_time")).toBe("11:02");
   });
 
+  it("distinguishes unknown, zero, count-only and expiring reset credits on refresh", async () => {
+    const { client } = mount(<QuotaSidebar />, liveQuota);
+    const update = (count, credits = []) => act(() => client.setQueryData(["quota"], {
+      ...liveQuota, reset_credits_available: count, reset_credits: credits,
+    }));
+    expect(screen.getByText("Available quota resets unknown")).toBeTruthy();
+    update(0);
+    await screen.findByText("Available quota resets: 0");
+    expect(screen.queryByRole("button", { name: "Available quota resets: 0" })).toBeNull();
+    update(1);
+    fireEvent.click(await screen.findByRole("button", { name: "Available quota reset: 1" }));
+    expect(screen.getByText("Expiration dates for 1 reset are unavailable.")).toBeTruthy();
+    const now = Date.now() / 1000;
+    update(1, [{ title: "Soon", expires_at: now + 3600 }]);
+    await screen.findByText("Soon");
+    expect(document.querySelector(".quota-reset-trigger.expiring")).toBeTruthy();
+    expect(document.querySelector("#quotaStatus").textContent).toContain("expires within 72 hours");
+    update(1, [{ title: "Later", expires_at: now + 73 * 3600 }]);
+    await screen.findByText("Later");
+    expect(document.querySelector(".quota-reset-trigger.expiring")).toBeNull();
+    update(null);
+    await screen.findByText("Available quota resets unknown");
+    expect(document.querySelector("#quotaResetPopover").open).toBe(false);
+  });
+
   it("preserves external reset titles and exposes known and missing expiration dates", () => {
     mount(<QuotaSidebar />, { ...liveQuota, reset_credits_available: 3, reset_credits_details_available: true, reset_credits: [{ title: "用户的重置", expires_at: null, expiry_known: true }, { title: "External title", expires_at: null, expiry_known: false }] });
     fireEvent.click(screen.getByRole("button", { name: "Available quota resets: 3" }));

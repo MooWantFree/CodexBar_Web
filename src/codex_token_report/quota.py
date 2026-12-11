@@ -11,12 +11,17 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -61,7 +66,15 @@ def _command_for_executable(executable: str | None) -> list[str] | None:
 
 
 def _desktop_codex_candidates() -> list[Path]:
-    """The Windows desktop app extracts its CLI into versioned local directories."""
+    if sys.platform == "darwin":
+        return [
+            binary for root in (Path("/Applications"), Path.home() / "Applications")
+            if (binary := root / "Codex.app/Contents/Resources/codex").is_file()
+            and os.access(binary, os.X_OK)
+        ]
+    if os.name != "nt":
+        return []
+    # Windows desktop extracts its CLI into versioned local directories.
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData/Local"
     binary_dir = base / "OpenAI/Codex/bin"
@@ -79,7 +92,39 @@ def _desktop_codex_candidates() -> list[Path]:
     return [path for _, path in sorted(candidates, key=lambda item: item[0], reverse=True)]
 
 
-def _codex_command() -> list[str]:
+@lru_cache(maxsize=64)
+def _reset_protocol_support(command: tuple[str, ...], file_stamps: tuple) -> int:
+    """Probe the installed binary offline. File stamps invalidate the cached result on upgrade."""
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                [*command, "app-server", "generate-json-schema", "--out", directory],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=True, timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            schema_path = Path(directory) / "v2/GetAccountRateLimitsResponse.json"
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        if "rateLimitResetCredits" in schema["properties"]:
+            summary = schema.get("definitions", {}).get("RateLimitResetCreditsSummary", {})
+            return 2 if "credits" in summary.get("properties", {}) else 1
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return 0
+
+
+def _command_stamps(command: list[str]) -> tuple:
+    stamps = []
+    for path in command:
+        try:
+            stat = Path(path).stat()
+            stamps.append((stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
+def _codex_commands() -> list[list[str]]:
     configured = os.environ.get("CODEX_TOKEN_REPORT_CODEX_BIN", "").strip().strip('"')
     if configured:
         executable = os.path.expandvars(str(Path(configured).expanduser()))
@@ -88,30 +133,78 @@ def _codex_command() -> list[str]:
             raise QuotaError("CODEX_TOKEN_REPORT_CODEX_BIN 指向的文件不存在，请检查路径。")
         command = _command_for_executable(executable)
         if command:
-            return command
+            return [command]
         raise QuotaError("无法使用配置的 Codex CLI，请指定 codex.exe 的路径。")
-    for name in ("codex.exe", "codex"):
-        command = _command_for_executable(shutil.which(name))
+    names = ("codex.exe", "codex") if os.name == "nt" else ("codex",)
+    executables = [shutil.which(name) for name in names]
+    for directory in os.get_exec_path():
+        root = Path(directory.strip('"'))
+        if root.is_absolute():
+            executables.append(shutil.which(str(root / "codex")))
+    executables.extend(str(path) for path in _desktop_codex_candidates())
+    commands = []
+    seen = set()
+    for executable in executables:
+        command = _command_for_executable(executable)
         if command:
-            return command
-    if os.name == "nt":
-        candidates = _desktop_codex_candidates()
-        if candidates:
-            return [str(candidates[0])]
+            identity = tuple(os.path.normcase(os.path.realpath(part)) for part in command)
+            if identity not in seen:
+                commands.append(command)
+                seen.add(identity)
+    if len(commands) > 1:
+        commands.sort(
+            key=lambda cmd: _reset_protocol_support(tuple(cmd), _command_stamps(cmd)), reverse=True,
+        )
+    if commands:
+        return commands
     raise QuotaError(
         "未找到 Codex CLI。请安装 CLI，或设置 CODEX_TOKEN_REPORT_CODEX_BIN。", code="cli_missing",
     )
 
 
+class _ResetData(IntEnum):
+    UNAVAILABLE = -1
+    UNKNOWN = 0
+    COUNT_ONLY = 1
+    PARTIAL_DETAILS = 2
+    COMPLETE = 3
+
+    @classmethod
+    def from_reading(cls, reading: dict) -> Self:
+        if reading["status"] != "ready":
+            return cls.UNAVAILABLE
+        count = reading["reset_credits_available"]
+        known = sum(credit["expiry_known"] for credit in reading["reset_credits"])
+        if count == 0 or (count is not None and known >= count):
+            return cls.COMPLETE
+        if known:
+            return cls.PARTIAL_DETAILS
+        return cls.UNKNOWN if count is None else cls.COUNT_ONLY
+
+
+@dataclass
+class _CliSelection:
+    candidates: list[tuple[list[str], tuple]]
+    command: list[str]
+    account_key: str | None
+    quality: _ResetData
+    retry_at: float
+
+
 class CodexRPC:
-    def __init__(self, codex_home: Path, timeout: float = 30, *, proxy_url: str | None = None):
+    def __init__(
+        self, codex_home: Path, timeout: float = 30, *, proxy_url: str | None = None,
+        command: list[str] | None = None,
+    ):
         self.codex_home = codex_home
+        self.command = command
         self.timeout = timeout
         self.proxy_url = proxy_url
         self.messages: queue.Queue[dict | None] = queue.Queue()
         self.request_id = 0
 
     def __enter__(self) -> Self:
+        command = self.command or _codex_commands()[0]
         env = {**os.environ, "CODEX_HOME": str(self.codex_home)}
         options = ["-s", "read-only", "-a", "never"]
         if self.proxy_url:
@@ -121,7 +214,7 @@ class CodexRPC:
         self.begin_read()
         try:
             self.process = subprocess.Popen(
-                [*_codex_command(), *options, "app-server"],
+                [*command, *options, "app-server"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -274,6 +367,9 @@ def normalize_quota(account: dict, response: dict) -> dict:
     credits = main.get("credits")
     credits = credits if isinstance(credits, dict) else None
     resets = response.get("rateLimitResetCredits")
+    available_count = _finite_number(resets.get("availableCount")) if isinstance(resets, dict) else None
+    if available_count is not None and (available_count < 0 or not available_count.is_integer()):
+        available_count = None
     reset_credits = []
     if isinstance(resets, dict) and isinstance(resets.get("credits"), list):
         for credit in resets["credits"]:
@@ -313,9 +409,7 @@ def normalize_quota(account: dict, response: dict) -> dict:
             }
             if credits is not None else None
         ),
-        "reset_credits_available": (
-            _finite_number(resets.get("availableCount")) if isinstance(resets, dict) else None
-        ),
+        "reset_credits_available": available_count,
         "reset_credits": reset_credits,
         "reset_credits_details_available": isinstance(resets, dict) and isinstance(resets.get("credits"), list),
     }
@@ -344,6 +438,7 @@ class QuotaService:
         self.reuse_rpc = reuse_rpc
         self._rpc: CodexRPC | None = None
         self._rpc_settings: tuple | None = None
+        self._selection: _CliSelection | None = None
 
     def _close_rpc(self) -> None:
         rpc, self._rpc = self._rpc, None
@@ -378,28 +473,73 @@ class QuotaService:
         )
 
     @contextmanager
-    def _connection(self) -> Iterator[CodexRPC]:
+    def _connection(self, command: list[str]) -> Iterator[CodexRPC]:
         proxy_url = saved_proxy_url(self.database) if self.database is not None else None
         fingerprint = self._rpc_fingerprint() if self.reuse_rpc else None
         if fingerprint is None:
             # A credential store with no auth file can change outside this
             # process without an observable file change.
             self._close_rpc()
-            with CodexRPC(self.codex_home, proxy_url=proxy_url) as rpc:
+            with CodexRPC(self.codex_home, command=command, proxy_url=proxy_url) as rpc:
                 yield rpc
             return
-        settings = (proxy_url, fingerprint)
+        settings = (command, _command_stamps(command), proxy_url, fingerprint)
         if self._rpc and (self._rpc_settings != settings or self._rpc.process.poll() is not None):
             self._close_rpc()
         if self._rpc is None:
-            self._rpc = CodexRPC(self.codex_home, proxy_url=proxy_url).__enter__()
+            self._rpc = CodexRPC(self.codex_home, command=command, proxy_url=proxy_url).__enter__()
             self._rpc_settings = settings
         else:
             self._rpc.begin_read()
         yield self._rpc
 
     def _fetch(self) -> dict:
-        with self._connection() as rpc:
+        commands = _codex_commands()
+        if len(commands) == 1:
+            return self._read_command(commands[0])
+        candidates = [(command, _command_stamps(command)) for command in commands]
+        selection = self._selection
+        if selection and selection.candidates == candidates and time.monotonic() < selection.retry_at:
+            preferred = selection.command
+            commands = [preferred, *(cmd for cmd in commands if cmd != preferred)]
+        else:
+            selection = None
+
+        best = None
+        best_quality = _ResetData.UNAVAILABLE
+        chosen = commands[0]
+        first_error = None
+        for command in commands:
+            try:
+                reading = self._read_command(command)
+            except QuotaError as exc:
+                self._close_rpc()
+                if exc.code == "logged_out" and best is None:
+                    raise
+                if first_error is None:
+                    first_error = exc
+                continue
+            key = reading.get("_account_key")
+            if best is not None and (key is None or key != best.get("_account_key")):
+                continue
+            quality = _ResetData.from_reading(reading)
+            if best is None or quality > best_quality:
+                best, chosen, best_quality = reading, command, quality
+            if quality == _ResetData.COMPLETE or key is None:
+                break
+            if (selection and command == selection.command and key == selection.account_key
+                    and quality != _ResetData.UNAVAILABLE and quality == selection.quality):
+                # Previous probes found no better data for this account.
+                return reading
+        if best is None:
+            raise first_error
+        self._selection = _CliSelection(
+            candidates, chosen, best.get("_account_key"), best_quality, time.monotonic() + 600,
+        )
+        return best
+
+    def _read_command(self, command: list[str]) -> dict:
+        with self._connection(command) as rpc:
             auth_refreshed = False
             try:
                 account = rpc.request("account/read", {"refreshToken": False}).get("account")
