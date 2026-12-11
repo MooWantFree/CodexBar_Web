@@ -384,10 +384,13 @@ describe("quota controls", () => {
     update(1, [{ title: "Soon", expires_at: now + 3600 }]);
     await screen.findByText("Soon");
     expect(document.querySelector(".quota-reset-trigger.expiring")).toBeTruthy();
-    expect(document.querySelector("#quotaStatus").textContent).toContain("expires within 72 hours");
+    const warning = screen.getByTitle("A quota reset expires within 72 hours");
+    expect(warning.textContent).toBe("!");
+    expect(document.querySelector("#quotaStatus").textContent).not.toContain("expires within 72 hours");
     update(1, [{ title: "Later", expires_at: now + 73 * 3600 }]);
     await screen.findByText("Later");
     expect(document.querySelector(".quota-reset-trigger.expiring")).toBeNull();
+    expect(screen.queryByTitle("A quota reset expires within 72 hours")).toBeNull();
     update(null);
     await screen.findByText("Available quota resets unknown");
     expect(document.querySelector("#quotaResetPopover").open).toBe(false);

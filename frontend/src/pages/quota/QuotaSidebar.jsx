@@ -35,7 +35,6 @@ export function QuotaSidebar() {
   useEffect(() => { dialog.current?.close?.(); setOpen(false); }, [quota?.reset_history_scope, quota?.status, canShowCredits]);
   const urgent = canShowCredits && credits.some(credit => credit.expires_at != null && credit.expires_at * 1000 > now && credit.expires_at * 1000 - now <= 72 * 60 * 60 * 1000);
   const notices = ready ? [
-    urgent && t("quota:resetExpiringSoon"),
     !windows.length && !limitReasons.length && t("quota:noPercentageQuotaWasReturned"),
     quota.archive_status === "error" && t("quota:rawQuotaReadingsCouldNotBeSaved"),
     quota.reset_history_status === "error" && t("quota:resetRecordsCouldNotBeSaved"),
@@ -69,6 +68,7 @@ export function QuotaSidebar() {
     </div>
     {loading ? <p id="quotaStatus" className="fine-print" aria-hidden="true"><UsageSkeleton className="usage-line-skeleton" /></p> : <p id="quotaStatus" className={`fine-print${quota?.status === "error" ? " error-text" : ""}`} aria-live="polite" title={[resetLabel, ...notices].join(" · ")}>
       {canShowCredits ? <button type="button" className={`quota-reset-trigger${urgent ? " expiring" : ""}`} aria-controls="quotaResetPopover" aria-haspopup="dialog" aria-expanded={open} onClick={showCredits}>{resetLabel}</button> : resetLabel}
+      {urgent && <span className="quota-expiry-icon" role="img" aria-label={t("quota:resetExpiringSoon")} title={t("quota:resetExpiringSoon")}>!</span>}
       {notices.length > 0 && ` · ${notices.join(" · ")}`}
     </p>}
     <dialog ref={dialog} id="quotaResetPopover" className="quota-reset-popover" aria-label={t("quota:availableResetExpirationDates")} onClose={() => setOpen(false)} onCancel={() => setOpen(false)} onClick={event => {
