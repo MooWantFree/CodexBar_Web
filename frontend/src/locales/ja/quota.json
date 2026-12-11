@@ -1,4 +1,6 @@
 {
+  "resetCountUnknown": "利用可能なリセット回数は不明です",
+  "resetExpiringSoon": "72 時間以内に期限が切れるリセットがあります",
   "estimateUnit": "推計の単位",
   "unitUsd": "米ドル",
   "unitCredit": "クレジット",

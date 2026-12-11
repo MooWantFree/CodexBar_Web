@@ -21,7 +21,6 @@ export function QuotaSidebar() {
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(timer); }, []);
-  useEffect(() => { dialog.current?.close?.(); setOpen(false); }, [quota?.reset_history_scope, quota?.status]);
   const ready = quota?.status === "ready";
   const windows = ready ? quota.windows || [] : [];
   const ordinaryUsage = quota?.ordinary_usage_allowed;
@@ -30,16 +29,19 @@ export function QuotaSidebar() {
   const limitReasons = ready
     ? [...new Set((quota.rate_limit_reached_types || []).map(type => limitMessages.get(type)).filter(Boolean))]
     : [];
-  const credits = quota?.reset_credits || [];
-  const count = ready ? Number(quota.reset_credits_available) || 0 : 0;
-  const urgent = ready && credits.some(credit => credit.expires_at != null && credit.expires_at * 1000 > now && credit.expires_at * 1000 - now <= 72 * 60 * 60 * 1000);
+  const credits = ready ? quota.reset_credits || [] : [];
+  const count = ready ? quota.reset_credits_available : null;
+  const canShowCredits = count > 0 || (count == null && credits.length > 0);
+  useEffect(() => { dialog.current?.close?.(); setOpen(false); }, [quota?.reset_history_scope, quota?.status, canShowCredits]);
+  const urgent = canShowCredits && credits.some(credit => credit.expires_at != null && credit.expires_at * 1000 > now && credit.expires_at * 1000 - now <= 72 * 60 * 60 * 1000);
   const notices = ready ? [
+    urgent && t("quota:resetExpiringSoon"),
     !windows.length && !limitReasons.length && t("quota:noPercentageQuotaWasReturned"),
     quota.archive_status === "error" && t("quota:rawQuotaReadingsCouldNotBeSaved"),
     quota.reset_history_status === "error" && t("quota:resetRecordsCouldNotBeSaved"),
     quota.value_history_status === "error" && t("quota:readingHistorySaveError"),
   ].filter(Boolean) : [systemMessage(quota?.message) || quotaError?.message || t("quota:quotaUnavailable")];
-  const resetLabel = t("quota:availableQuotaResets", { count });
+  const resetLabel = count == null ? t("quota:resetCountUnknown") : t("quota:availableQuotaResets", { count });
   const busy = quotaLoading || quotaRefreshing || scanning;
   const loading = !quota && busy && !quotaError;
   function showCredits() {
@@ -65,8 +67,9 @@ export function QuotaSidebar() {
     <div className="quota-limit-notice error-text" role="status">
       {limitReasons.map(key => <p key={key}>{t(key)}</p>)}
     </div>
-    {loading ? <p id="quotaStatus" className="fine-print" aria-hidden="true"><UsageSkeleton className="usage-line-skeleton" /></p> : (notices.length > 0 || count > 0) && <p id="quotaStatus" className={`fine-print${quota?.status === "error" ? " error-text" : ""}`} aria-live="polite" title={[count > 0 && resetLabel, ...notices].filter(Boolean).join(" · ")}>
-      {count > 0 && <><button type="button" className={`quota-reset-trigger${urgent ? " expiring" : ""}`} aria-controls="quotaResetPopover" aria-haspopup="dialog" aria-expanded={open} onClick={showCredits}>{resetLabel}</button>{notices.length > 0 ? " · " : ""}</>}{notices.join(" · ")}
+    {loading ? <p id="quotaStatus" className="fine-print" aria-hidden="true"><UsageSkeleton className="usage-line-skeleton" /></p> : <p id="quotaStatus" className={`fine-print${quota?.status === "error" ? " error-text" : ""}`} aria-live="polite" title={[resetLabel, ...notices].join(" · ")}>
+      {canShowCredits ? <button type="button" className={`quota-reset-trigger${urgent ? " expiring" : ""}`} aria-controls="quotaResetPopover" aria-haspopup="dialog" aria-expanded={open} onClick={showCredits}>{resetLabel}</button> : resetLabel}
+      {notices.length > 0 && ` · ${notices.join(" · ")}`}
     </p>}
     <dialog ref={dialog} id="quotaResetPopover" className="quota-reset-popover" aria-label={t("quota:availableResetExpirationDates")} onClose={() => setOpen(false)} onCancel={() => setOpen(false)} onClick={event => {
       if (event.target !== event.currentTarget) return;

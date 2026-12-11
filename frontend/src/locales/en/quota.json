@@ -1,4 +1,6 @@
 {
+  "resetCountUnknown": "Available quota resets unknown",
+  "resetExpiringSoon": "A quota reset expires within 72 hours",
   "estimateUnit": "Estimate unit",
   "unitUsd": "USD",
   "unitCredit": "Credits",

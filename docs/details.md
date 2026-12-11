@@ -135,8 +135,9 @@ macOS / Linux 为 `~/.local/share/codex-token-report/usage.sqlite3`. 可通过 `
 
 ## 指定 Codex CLI
 
-实时额度查询需要可用的 Codex CLI 和 ChatGPT 登录. macOS / Linux 需确保 `codex`
-在当前终端的 `PATH` 中; 也可指定可执行文件:
+实时额度查询需要通过 ChatGPT 登录 Codex。报表会查找 `PATH` 中的 CLI、Windows 桌面版自带的 CLI，以及 macOS 在 `/Applications` 或 `~/Applications` 下安装的 Codex.app。只有一个候选时直接使用，多个候选时优先使用支持重置卡明细的版本。若只读到数量，仍会显示可用次数；读不到数量时显示未知。已知到期时间的卡会在到期前 72 小时内提醒。
+
+如需固定使用某个 CLI，可指定可执行文件：
 
 ```sh
 export CODEX_TOKEN_REPORT_CODEX_BIN="/path/to/codex"

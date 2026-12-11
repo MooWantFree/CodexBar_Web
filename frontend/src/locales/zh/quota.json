@@ -1,4 +1,6 @@
 {
+  "resetCountUnknown": "可用重置卡数量未知",
+  "resetExpiringSoon": "有重置卡将在 72 小时内到期",
   "estimateUnit": "估算单位",
   "unitUsd": "美元",
   "unitCredit": "credit",
