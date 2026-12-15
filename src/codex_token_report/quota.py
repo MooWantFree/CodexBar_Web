@@ -664,9 +664,10 @@ class QuotaService:
                         result["reset_events"] = self.history.records(
                             history_key, now, confirmed_only=True,
                         )
-                        result["reset_records"] = self.history.records(
-                            history_key, now,
-                        )
+                        records = self.history.records(history_key, now)
+                        result["reset_records"] = records
+                        if self.archive and result["archive_status"] == "available":
+                            result["reset_records"] = self.archive.reset_timeline(history_key, records)
                         result["reset_history_status"] = (
                             "recording" if result["status"] == "ready" and key else "available"
                         )
@@ -689,6 +690,19 @@ class QuotaService:
             self.cached = result
             self.checked = time.monotonic()
             return result
+
+    def usage_history(self, *, through: datetime | None = None) -> dict:
+        with self.lock:
+            snapshot = self.cached or {}
+            latest = snapshot.get("fetched_at") or snapshot.get("history_fetched_at")
+            key = self._history_account_key
+            scope = snapshot.get("reset_history_scope")
+        if not (self.archive and key and latest):
+            return {"reset_history_scope": scope, "windows": []}
+        end = datetime.fromisoformat(latest)
+        if through is not None:
+            end = min(through, end)
+        return {"reset_history_scope": scope, **self.archive.usage_history(key, end)}
 
     def value_records(
         self, *, price_mode: str = "snapshot", offset: int = 0, limit: int = 20,

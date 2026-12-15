@@ -9,6 +9,7 @@ import { rangeQuery } from "../../lib/range";
 import { EmptyState } from "../../components/Shared";
 import { UsageSkeleton } from "../../components/UsageSkeleton";
 import { HistoryNotice, historyAvailable, historyContext } from "./QuotaShared";
+import { RecentPlanUsage } from "./RecentPlanUsage";
 
 export function groupResetRecords(records = []) {
   const grouped = new Map();
@@ -54,9 +55,12 @@ export function ResetsPage() {
     ? t("quota:resetTimesIncludeEstimatedTimes", { context: historyContext(quota), count: resets.length, estimated: formatNumber(resets.filter(record => record.estimated).length) })
     : systemMessage(quota?.message) || quotaError?.message || t("quota:noLocalAccountResetRecordsAreAvailable");
   if (quota?.reset_history_status === "error") status += ` · ${t("quota:resetHistoryReadError")}`;
-  return <section className="page" data-page="resets"><section className="panel reset-panel">
-    <div className="panel-heading"><h2>{t("quota:quotaResetRecords")}</h2><button id="refreshResetsButton" type="button" className="button" disabled={busy} onClick={() => refreshQuota().catch(() => {})}>{t(busy ? "quota:reading" : "quota:refreshRecords")}{busy && <UsageSkeleton className="usage-inline-skeleton" style={{ display: "inline-block", width: 24, height: 8, marginLeft: 8, verticalAlign: "middle" }} />}</button></div>
+  return <section className="page" data-page="resets">
     <HistoryNotice quota={quota} />
+    {historyAvailable(quota) && (quota.fetched_at || quota.history_fetched_at) &&
+      <RecentPlanUsage key={scope} quota={quota} busy={busy} selected={selected} onSelect={select} />}
+    <section className="panel reset-panel">
+    <div className="panel-heading"><h2>{t("quota:quotaResetRecords")}</h2><button id="refreshResetsButton" type="button" className="button" disabled={busy} onClick={() => refreshQuota().catch(() => {})}>{t(busy ? "quota:reading" : "quota:refreshRecords")}{busy && <UsageSkeleton className="usage-inline-skeleton" style={{ display: "inline-block", width: 24, height: 8, marginLeft: 8, verticalAlign: "middle" }} />}</button></div>
     <p className="fine-print">{t("quota:resetSelectionHint", { timezone })}</p>
     <div className="reset-selection" aria-live="polite"><span id="resetSelectionStatus">{selected ? t("quota:selectedChooseAnotherTime", { time: formatDateTime(selected.stamp) }) : t("quota:chooseTheFirstTime")}</span><button type="button" className="button ghost" disabled={!selected} onClick={() => setSelection(null)}>{t("quota:cancelSelection")}</button></div>
     <p id="resetHistoryStatus" className="fine-print" role="status">{status}</p>

@@ -350,6 +350,76 @@ describe("quota controls", () => {
     expect(document.querySelector("#resetRecords").getAttribute("aria-busy")).toBe("false");
   });
 
+  it("plots remaining quota, skips gaps, and selects exact resets for the displayed window", async () => {
+    const weekly = { limit_id: "codex", window_minutes: 10080 };
+    const start = "2026-09-03T02:00:00Z";
+    const first = "2026-09-20T03:00:31Z", last = "2026-09-27T03:00:31Z";
+    const quota = { ...liveQuota, reset_records: [
+      { ...weekly, reset_at: first }, { ...weekly, reset_at: last }, ...liveQuota.reset_records,
+    ] };
+    const intervals = Array(64).fill(null);
+    intervals[38] = { fetched_at: first, remaining_percent: 100 };
+    intervals[63] = { fetched_at: savedAt, remaining_percent: 0 };
+    const windows = [cycle, weekly].map(row => ({ ...row, start_at: start, end_at: savedAt, intervals }));
+    vi.stubGlobal("fetch", vi.fn(async () => response({ windows, reset_history_scope: quota.reset_history_scope })));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    mount(<ResetsPage />, quota, "/resets");
+    const plot = await screen.findByRole("img", { name: "Quota usage over time" });
+    const chart = within(plot.closest("figure"));
+    const summary = chart.getByRole("status");
+    expect(summary.textContent).toContain("0%History through");
+    fireEvent.keyDown(plot, { key: "ArrowLeft" });
+    expect(summary.textContent).toContain("100%History through");
+    fireEvent.keyDown(plot, { key: "End" });
+    expect(summary.querySelector("time").dateTime).toBe(savedAt);
+    expect(chart.getAllByText("Reset")).toHaveLength(2);
+    const choice = screen.getByRole("combobox", { name: "Quota window" });
+    fireEvent.change(choice, { target: { value: choice.options[0].value } });
+    expect(screen.getAllByText("Reset")).toHaveLength(1);
+    fireEvent.change(choice, { target: { value: choice.options[1].value } });
+    const [a, b] = screen.getAllByText("Reset");
+    fireEvent.click(a);
+    expect(a.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(b);
+    const params = new URLSearchParams(screen.getByTestId("location").textContent.split("?")[1]);
+    expect(params.get("start_at")).toBe(new Date(first).toISOString());
+    expect(params.get("end_at")).toBe(new Date(last).toISOString());
+  });
+
+  it("browses older quota pages, flags same-cycle increases and exposes crowded resets", async () => {
+    const weekly = { limit_id: "codex", window_minutes: 10080 };
+    const first = "2026-09-01T00:15:00Z", second = "2026-09-01T01:15:00Z";
+    const quota = { ...liveQuota, reset_records: [first, second].map(reset_at => ({ ...weekly, reset_at })) };
+    const dates = [savedAt, "2026-09-03T02:00:00+00:00", "2026-08-06T02:00:00+00:00", "2026-07-09T02:00:00+00:00"];
+    vi.stubGlobal("fetch", vi.fn(async url => {
+      const through = new URL(url, "http://localhost").searchParams.get("through");
+      const index = through ? dates.indexOf(through) : 0;
+      return response({ reset_history_scope: quota.reset_history_scope, windows: [{
+        ...weekly, end_at: dates[index], start_at: dates[index + 1], previous_at: index === 2 ? null : dates[index + 1],
+        intervals: [{ fetched_at: dates[index], remaining_percent: 90 }],
+        increases: index === 1 ? [{ fetched_at: first, before: 86, after: 90 }] : [],
+      }] });
+    }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    mount(<ResetsPage />, quota, "/resets");
+    const earlier = screen.getByRole("button", { name: "Earlier" });
+    const later = screen.getByRole("button", { name: "Later" });
+    await screen.findByText("Now");
+    expect(later.disabled).toBe(true);
+    fireEvent.click(earlier);
+    await screen.findByText(/rose from 86% to 90%/);
+    expect(screen.queryByText("Now")).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Reset ×2" }), { target: { value: new Date(first).toISOString() } });
+    expect(document.querySelector("#resetSelectionStatus").textContent).toContain("Selected");
+    fireEvent.click(earlier);
+    await screen.findByText("Jul 9");
+    expect(earlier.disabled).toBe(true);
+    fireEvent.click(later);
+    await screen.findByText(/rose from 86% to 90%/);
+    fireEvent.click(screen.getByRole("button", { name: "Back to latest" }));
+    await screen.findByText("Now");
+  });
+
   it("uses exact reset instants and configured-zone local fields for the overview range", () => {
     const quota = { ...liveQuota, reset_records: [
       { reset_at: "2026-09-30T02:00:31Z", slot: "primary", limit_id: "codex", window_minutes: 300, method: "regular" },
