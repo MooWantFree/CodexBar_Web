@@ -9,6 +9,7 @@ from codex_token_report.config import Settings
 from codex_token_report.db import Database
 from codex_token_report.main import create_app
 from codex_token_report.quota import QuotaError, QuotaService
+from codex_token_report.quota_archive import QuotaArchive
 from codex_token_report.quota_history import QuotaHistory, account_key
 
 WEEK = 7 * 24 * 60 * 60
@@ -200,6 +201,35 @@ def test_confirmation_replaces_a_nearby_estimate(history: QuotaHistory):
     recent = [item for item in records if item["date"] == "2026-09-21"]
     assert len(recent) == 1
     assert recent[0]["method"] == "early" and recent[0]["confidence"] == "confirmed"
+
+
+@pytest.mark.parametrize("change", ["rolling", "used", "gap", "fixed", "credit"])
+def test_first_use_after_scheduled_reset_is_not_a_second_reset(history, tmp_path, change):
+    archive = QuotaArchive(history.database, tmp_path)
+    reset = stamp("2026-12-01T21:53:31+08:00")
+    history.observe("alice", reading(reset, 82), reset - 28)
+    for offset in (38, 104, 170, 236, 912):
+        inferred = min(172, offset - 1)
+        snapshot = reading(reset + WEEK + inferred, 2 if offset == 912 else 0,
+                           reset_credits_available=3,
+                           fetched_at=datetime.fromtimestamp(reset + offset, UTC).isoformat())
+        history.observe("alice", snapshot, reset + offset)
+        if offset == 104:
+            if change == "gap":
+                continue
+            if change == "used":
+                snapshot["windows"][0]["used_percent"] = 1
+            if change == "fixed":
+                snapshot["windows"][0]["resets_at"] = reset + WEEK + 37
+            if change == "credit":
+                snapshot["reset_credits_available"] = 2
+        archive.save("alice", snapshot)
+
+    records = history.records("alice", reset + 912)
+    assert [r["method"] for r in records[:2]] == ["estimated", "scheduled"]
+    timeline = archive.reset_timeline("alice", records)
+    assert timeline == (records[1:] if change == "rolling" else records)
+    assert history.records("alice", reset + 912) == records
 
 
 def test_api_records_history_without_exposing_identity_and_restores_on_fetch_error(

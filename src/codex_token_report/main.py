@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, field_validator
+from pydantic import AwareDatetime, BaseModel, field_validator
 from watchfiles import Change, awatch
 
 from .codex_speed import fetch_speed_multipliers
@@ -818,6 +818,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/quota/refresh")
     async def refresh_quota() -> dict:
         return await quota_operation("read", force=True)
+
+    @app.get("/api/quota/usage")
+    async def quota_usage(through: AwareDatetime | None = None) -> dict:
+        if through and through.year < 1970:
+            raise HTTPException(status_code=400, detail="Invalid history timestamp")
+        try:
+            return await quota_operation("usage_history", through=through)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="额度读数历史读取失败，请稍后重试。") from exc
 
     @app.get("/api/quota/value")
     async def quota_value(

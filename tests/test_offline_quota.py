@@ -81,6 +81,9 @@ def test_offline_restart_restores_history_and_frozen_dollars(saved_app, monkeypa
     assert offline["history_label"] == "上次保存的账号"
     assert offline["history_fetched_at"] == before["fetched_at"]
     assert offline["reset_records"] == resets
+    usage = restarted.get("/api/quota/usage").json()
+    assert usage["reset_history_scope"] == offline["reset_history_scope"]
+    assert usage["windows"][0]["intervals"][-1]["remaining_percent"] == 80
     frozen = restarted.get("/api/quota/value").json()
     assert frozen["saved"] and frozen["history_mode"] == "offline"
     assert frozen["fetched_at"] == before["fetched_at"]
@@ -116,6 +119,7 @@ def test_known_new_account_never_falls_back_to_previous_account(saved_app, monke
     })
     result = client.post("/api/quota/refresh").json()
     assert result["history_mode"] == "verified" and result["reset_records"] == []
+    assert client.get("/api/quota/usage").json()["windows"] == []
     assert client.get("/api/quota/value/history").json()["total"] == 0
     assert client.get(f"/api/quota/value/history/{old_id}").status_code == 404
     assert client.get("/api/quota/value").json()["windows"] == []
@@ -152,6 +156,51 @@ def test_all_public_quota_reads_are_saved_even_without_valued_cycle(saved_app, m
     assert len(rows) == 2
     assert json.loads(rows[1]["payload_json"])["windows"][0]["used_percent"] == 0
     assert all("_account_key" not in row["payload_json"] for row in rows)
+    assert client.get("/api/quota/usage").json()["windows"][0]["intervals"][-1]["remaining_percent"] == 100
+
+
+def test_usage_keeps_latest_reading_per_window_and_leaves_gaps(saved_app):
+    app, client, _, reading, _ = saved_app
+    archive = app.state.quota.archive
+    short = reading["windows"][0]
+    weekly = {**short, "slot": "secondary", "window_minutes": 10080}
+    for day, remaining in [("09-04T04:00", 10), ("09-05T04:00", 60),
+                           ("10-02T03:17", 40), ("10-02T03:18", 0), ("10-02T03:19", None)]:
+        archive.save("account-a", {
+            "fetched_at": f"2026-{day}:00+00:00",
+            "windows": [{**window, "remaining_percent": remaining} for window in (short, weekly)],
+        })
+    archive.save("account-b", {"fetched_at": "2026-10-02T03:59:00+00:00", "windows": [weekly]})
+    result = client.get("/api/quota/usage").json()
+    assert "account-" not in json.dumps(result)
+    windows = {row["window_minutes"]: row for row in result["windows"]}
+    assert windows[10080]["start_at"] == "2026-09-04T04:00:00+00:00"
+    assert windows[300]["start_at"] == "2026-10-01T08:00:00+00:00"
+    assert len(windows[10080]["intervals"]) == 64
+    assert [r["remaining_percent"] for r in windows[10080]["intervals"] if r] == [60, 0]
+    assert [r["remaining_percent"] if r else None for r in windows[300]["intervals"][-3:]] == [0, None, 80]
+    assert windows[10080]["previous_at"] == windows[10080]["start_at"]
+    older = client.get("/api/quota/usage", params={"through": windows[10080]["previous_at"]}).json()
+    week = next(row for row in older["windows"] if row["window_minutes"] == 10080)
+    assert week["previous_at"] is None
+    assert [r["remaining_percent"] for r in week["intervals"] if r] == [10]
+    assert client.get("/api/quota/usage?through=invalid").status_code == 400
+    assert client.get("/api/quota/usage?through=2026-09-01T00:00:00").status_code == 400
+
+
+def test_usage_distinguishes_a_percentage_increase_from_a_changed_deadline(saved_app):
+    app, client, _, reading, _ = saved_app
+    archive = app.state.quota.archive
+    short = reading["windows"][0]
+    for stamp, remaining, shift in [("02:00", 86, 0), ("02:01", 90, 0), ("02:02", 100, 3600)]:
+        archive.save("account-a", {
+            "fetched_at": f"2026-10-02T{stamp}:00+00:00",
+            "windows": [{**short, "remaining_percent": remaining, "resets_at": short["resets_at"] + shift}],
+        })
+    result = client.get("/api/quota/usage").json()
+    assert result["windows"][0]["increases"] == [
+        {"fetched_at": "2026-10-02T02:01:00+00:00", "before": 86, "after": 90},
+    ]
 
 
 def test_cli_refreshes_authentication_once_and_preserves_identified_account(tmp_path, monkeypatch):
