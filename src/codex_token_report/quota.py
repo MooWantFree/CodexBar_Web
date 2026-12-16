@@ -707,12 +707,12 @@ class QuotaService:
     def value_records(
         self, *, price_mode: str = "snapshot", offset: int = 0, limit: int = 20,
         include_current: bool = True, current_window_minutes: int | None = None,
+        include_credits: bool = True,
     ) -> dict:
         """Read verified account history or explicitly labelled local archives, without RPC."""
         with self.lock:
-            if (
-                not self.value_history or not self._history_account_key or not self.cached
-            ):
+            key = self._history_account_key
+            if not self.value_history or not key or not self.cached:
                 return {
                     "status": "unavailable",
                     "message": "请成功读取当前账号额度后查看历史；需要可识别的账号身份。",
@@ -720,25 +720,28 @@ class QuotaService:
                     "has_more": False,
                 }
             report = self.value_history.records(
-                self._history_account_key, price_mode=price_mode, offset=offset, limit=limit,
+                key, price_mode=price_mode, offset=offset, limit=limit,
                 current_quota=self.cached, include_current=include_current,
                 current_window_minutes=current_window_minutes,
             )
-            return {**self.value_history.credits.enrich(self._history_account_key, report),
-                    **self._history_context()}
+            report.update(self._history_context())
+        # Fit against the captured account without blocking unrelated quota reads.
+        return self.value_history.credits.enrich(key, report) if include_credits else report
 
-    def value_observations(self, cycle_id: int, *, price_mode: str = "snapshot") -> dict | None:
+    def value_observations(
+        self, cycle_id: int, *, price_mode: str = "snapshot", include_credits: bool = True,
+    ) -> dict | None:
         with self.lock:
-            if (
-                not self.value_history or not self._history_account_key or not self.cached
-            ):
+            key = self._history_account_key
+            if not self.value_history or not key or not self.cached:
                 return None
-            result = self.value_history.observations(
-                self._history_account_key, cycle_id, price_mode=price_mode,
-                current_quota=self.cached,
+            report = self.value_history.observations(
+                key, cycle_id, price_mode=price_mode, current_quota=self.cached,
             )
-            return {**self.value_history.credits.enrich(self._history_account_key, result),
-                    **self._history_context()} if result else None
+            if report is None:
+                return None
+            report.update(self._history_context())
+        return self.value_history.credits.enrich(key, report) if include_credits else report
 
     def live_credit_values(self, snapshot: dict, report: dict) -> dict:
         with self.lock:
@@ -750,13 +753,18 @@ class QuotaService:
             "history_mode", "history_label", "history_fetched_at", "history_directory_verified",
         )}
 
-    def saved_value(self, *, price_mode: str = "snapshot") -> dict | None:
+    def saved_value(
+        self, *, price_mode: str = "snapshot", include_credits: bool = True,
+    ) -> dict | None:
         """Return frozen observed dollars, never value new logs against an old percentage."""
         with self.lock:
-            if not self.value_history or not self._history_account_key or not self.cached:
+            key = self._history_account_key
+            if not self.value_history or not key or not self.cached:
                 return None
             if self.cached.get("status") == "ready":
                 return None
-            result = self.value_history.latest_report(self._history_account_key, price_mode=price_mode)
-            return {**self.value_history.credits.enrich(self._history_account_key, result),
-                    **self._history_context(), "saved": True} if result else None
+            report = self.value_history.latest_report(key, price_mode=price_mode)
+            if report is None:
+                return None
+            report.update(self._history_context(), saved=True)
+        return self.value_history.credits.enrich(key, report) if include_credits else report

@@ -145,6 +145,28 @@ function QuotaValueCardSkeleton({ window, unit }) {
 
 const compatibilityError = () => new Error(t("quota:incompatibleResponse"));
 
+function useValueQuery({ key, enabled, unit, path, params, rows, cycleId }) {
+  const client = useQueryClient();
+  const credits = unit === "credit";
+  // A full response includes dollars too. Older servers also return credits
+  // on a dollar request, so either tab can reuse an already complete report.
+  const other = client.getQueryState([...key, credits ? "usd" : "credit"]);
+  return useQuery({
+    queryKey: [...key, unit], enabled,
+    initialData: () => {
+      if (!other?.data || other.isInvalidated) return undefined;
+      if (!credits || other.data.credit_fits || other.data[rows].some(row => row.credit_estimate)) return other.data;
+    },
+    initialDataUpdatedAt: other?.dataUpdatedAt,
+    queryFn: async ({ signal }) => {
+      const search = new URLSearchParams({ ...params, include_credits: credits });
+      const report = await apiGet(`${path}?${search}`, { signal });
+      if (!Array.isArray(report?.[rows]) || (cycleId != null && report.cycle?.id !== cycleId)) throw compatibilityError();
+      return report;
+    },
+  });
+}
+
 function EstimateTableHead({ headers, unit }) {
   const fullLabel = estimateColumns[unit].find(column => column.metric === "full").label;
   return <thead><tr>{headers.map(label => <th scope="col" key={label} className={label === fullLabel ? "quota-value-primary" : undefined}>{t(label)}</th>)}</tr></thead>;
@@ -199,21 +221,19 @@ export function QuotaValuePage() {
   const detailPanel = useRef(null), detailTrigger = useRef(null);
   const focusedDetail = useRef(null);
   const enabled = Boolean(quota) && !quotaLoading && !quotaRefreshing && !scanning && !refreshing;
-  const current = useQuery({ queryKey: ["quota-value", scope, mode, version], enabled, queryFn: async ({ signal }) => {
-    const report = await apiGet(`/api/quota/value?${new URLSearchParams({ price_mode: mode })}`, { signal });
-    if (!report || !Array.isArray(report.windows)) throw compatibilityError();
-    return report;
-  } });
-  const history = useQuery({ queryKey: ["quota-value-history", scope, mode, version, page], enabled, queryFn: async ({ signal }) => {
-    const report = await apiGet(`/api/quota/value/history?${new URLSearchParams({ price_mode: mode, offset: page * 20, limit: 20, current_window_minutes: weeklyWindowMinutes })}`, { signal });
-    if (!report || !Array.isArray(report.cycles)) throw compatibilityError();
-    return report;
-  } });
-  const detail = useQuery({ queryKey: ["quota-value-detail", scope, mode, version, selectedID], enabled: enabled && selectedID != null, queryFn: async ({ signal }) => {
-    const report = await apiGet(`/api/quota/value/history/${selectedID}?${new URLSearchParams({ price_mode: mode })}`, { signal });
-    if (report?.cycle?.id !== selectedID || !Array.isArray(report.observations)) throw compatibilityError();
-    return report;
-  } });
+  const current = useValueQuery({
+    key: ["quota-value", scope, mode, version], unit, enabled,
+    path: "/api/quota/value", params: { price_mode: mode }, rows: "windows",
+  });
+  const history = useValueQuery({
+    key: ["quota-value-history", scope, mode, version, page], unit, enabled,
+    path: "/api/quota/value/history", rows: "cycles",
+    params: { price_mode: mode, offset: page * 20, limit: 20, current_window_minutes: weeklyWindowMinutes },
+  });
+  const detail = useValueQuery({
+    key: ["quota-value-detail", scope, mode, version, selectedID], unit, enabled: enabled && selectedID != null,
+    path: `/api/quota/value/history/${selectedID}`, params: { price_mode: mode }, rows: "observations", cycleId: selectedID,
+  });
   useEffect(() => { setPage(0); setSelection(null); setActionError(null); }, [identity]);
   useEffect(() => {
     if (selectedID == null) { focusedDetail.current = null; return; }
@@ -224,13 +244,15 @@ export function QuotaValuePage() {
       detailPanel.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
   }, [detail.data, selectedID, identity]);
-  if (current.data?.status === "ready") lastCurrent.current = { identity, report: current.data };
-  if (history.data?.status === "ready") lastHistory.current = { identity: historyIdentity, report: history.data };
+  const currentKey = `${identity}:${unit}`, historyKey = `${historyIdentity}:${unit}`;
+  if (current.data?.status === "ready") lastCurrent.current = { identity: currentKey, report: current.data };
+  if (history.data?.status === "ready") lastHistory.current = { identity: historyKey, report: history.data };
   const detailIdentity = `${identity}:${selectedID}`;
-  if (detail.data) lastDetail.current = { identity: detailIdentity, report: detail.data };
-  const report = current.data || (lastCurrent.current?.identity === identity ? lastCurrent.current.report : null);
-  const historyReport = history.data || (lastHistory.current?.identity === historyIdentity ? lastHistory.current.report : null);
-  const detailReport = detail.data || (lastDetail.current?.identity === detailIdentity ? lastDetail.current.report : null);
+  if (detail.data) lastDetail.current = { identity: detailIdentity, unit, report: detail.data };
+  const report = current.data || (lastCurrent.current?.identity === currentKey ? lastCurrent.current.report : null);
+  const historyReport = history.data || (lastHistory.current?.identity === historyKey ? lastHistory.current.report : null);
+  const previousDetail = lastDetail.current?.identity === detailIdentity ? lastDetail.current : null;
+  const detailReport = detail.data || (previousDetail?.unit === unit ? previousDetail.report : null);
   const saved = Boolean(report?.saved || quota?.status !== "ready" || current.isError || actionError);
   const busy = quotaLoading || quotaRefreshing || scanning || refreshing;
   const accountLoading = !quota && busy && !quotaError;
@@ -314,7 +336,11 @@ export function QuotaValuePage() {
           <td>{valueTime(cycle.fetched_at)}</td>
           <ProjectionCells row={cycle} unit={unit} />
           <td>{formatNumber(cycle.observation_count)}</td>
-          <td><button type="button" className="button ghost" disabled={busy || history.isFetching} aria-controls="quotaValueHistoryDetail" aria-expanded={selected} onClick={event => { detailTrigger.current = event.currentTarget; setSelection(selected ? null : { identity: historyIdentity, id: cycle.id }); }}>{t(selected ? "quota:hideDetails" : "quota:viewReadings")}</button></td>
+          <td><button type="button" className="button ghost" ref={selected ? detailTrigger : undefined}
+            disabled={busy || history.isFetching} aria-controls="quotaValueHistoryDetail" aria-expanded={selected}
+            onClick={() => setSelection(selected ? null : { identity: historyIdentity, id: cycle.id })}>
+            {t(selected ? "quota:hideDetails" : "quota:viewReadings")}
+          </button></td>
         </tr>;
       })}{!historyLoading && !cycles.length && <tr><td colSpan={historyHeaders.length} className="empty-state">{systemMessage(historyReport?.message || quota?.message) || history.error?.message || quotaError?.message || t("quota:noSavedCycles")}</td></tr>}</tbody></table></div>
       <Pager page={displayedPage} pages={Math.ceil((historyReport?.total || 0) / 20)} loading={historyLoading} disabled={busy || history.isFetching} onPage={next => { setSelection(null); setPage(next); }} />
@@ -325,7 +351,7 @@ export function QuotaValuePage() {
       <ErrorNotice error={detail.error} />
       {showCredits && detailReport && <CreditWeights row={detailReport.cycle} report={detailReport} />}
       {detailLoading ? <UsageSkeleton className="quota-usage-chart-skeleton" /> : detailReport && <QuotaUsageChart key={`chart:${detailIdentity}`} observations={detailReport.observations} />}
-      {detailReport && <ReadingList key={`list:${detailIdentity}`} observations={detailReport.observations} loading={detailLoading} unit={unit} />}
+      {(detailReport || (detailLoading && previousDetail)) && <ReadingList key={`list:${detailIdentity}`} observations={detailReport?.observations ?? []} loading={detailLoading} unit={unit} />}
     </section></>}
     </div>
   </section>;

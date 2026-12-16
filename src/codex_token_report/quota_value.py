@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .credit_rates import credit_basis
+from .credit_rates import BUNDLED_RATES, credit_basis
 from .db import Database
 from .pricing_store import PricingStore
 from .quota_history import BOUNDARY_TOLERANCE
@@ -172,9 +172,9 @@ def build_quota_value_report(
     except OverflowError:
         end_bound = fetched
     events = database.fetch_events(start_at=first_start.isoformat(), end_before=end_bound.isoformat())
-    events = pricing.prepare_events(events, price_mode)
+    # Use one rate table for the report totals and the saved per-model credit basis.
+    events, catalog = pricing.prepare_report_events(events, price_mode)
     stamped = [(event, _utc_time(event.get("timestamp_utc"))) for event in events]
-    catalog = pricing.catalog()
     for row, start in eligible:
         selected = [event for event, stamp in stamped if stamp is not None and start <= stamp < fetched]
         if not selected and row["used_percent"] > 0:
@@ -185,7 +185,7 @@ def build_quota_value_report(
             fast_standard_fallback=False,
         )["total"]
         row["total"] = total
-        row["credit_basis"] = credit_basis(selected)
+        row["credit_basis"] = credit_basis(selected, catalog.credit_rates or BUNDLED_RATES)
         if row["used_percent"] == 0:
             row.update(status="no_usage", message="已消耗为 0%，无法据此外推每 1% 或整窗价值。")
         else:

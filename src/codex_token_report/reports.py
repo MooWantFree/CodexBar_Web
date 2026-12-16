@@ -72,6 +72,7 @@ def _add_event(
             cache_write_input_tokens=cache_write,
             output_tokens=output,
             service_tier=service_tier,
+            timestamp_utc=event.get("timestamp_utc"),
         )
     service_tier = result.service_tier
     inferred = int(event.get("price_snapshot", {}).get("inferred", False))

@@ -225,7 +225,7 @@ def test_quota_extrapolation_excludes_unknown_fast_standard_fallback(has_standar
     if has_standard:
         events.append(_event("standard", service_tier="standard"))
     database = SimpleNamespace(fetch_events=lambda **kwargs: events)
-    pricing = SimpleNamespace(prepare_events=lambda selected, mode: selected, catalog=lambda: catalog)
+    pricing = SimpleNamespace(prepare_report_events=lambda selected, mode: (selected, catalog))
     quota = {
         "status": "ready", "fetched_at": "2026-10-01T02:00:00+00:00",
         "reset_records": [], "windows": [{

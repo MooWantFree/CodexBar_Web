@@ -12,7 +12,9 @@ from urllib.parse import quote
 
 import httpx
 
-from .codex_speed import SPEED_CACHE_KEY, SPEED_PRICING_SOURCE
+from .codex_speed import SPEED_CACHE_KEY, SPEED_PRICING_SOURCE, parse_speed_multipliers
+from .credit_rate_parser import parse_credit_rates
+from .credit_rates import CREDIT_CACHE_KEY, CREDIT_PRICING_SOURCE, CreditRates, credit_model
 from .db import Database
 from .models_dev import CATALOG_CACHE_KEY, CATALOG_URL, fetch_catalog, parse_model, valid_models
 from .pricing import API_FAST_MULTIPLIERS, FAST_PRICING_VERSION, PriceCatalog
@@ -33,11 +35,11 @@ class PricingStore:
         *,
         database: Database,
         fetch_models: Callable[[], dict[str, Any]] | None = None,
-        fetch_speed_multipliers: Callable[[], dict[str, Any]] | None = None,
+        fetch_codex_pricing: Callable[[], str] | None = None,
     ) -> None:
         self.database = database
         self._fetch_models_override = fetch_models
-        self._fetch_speed_multipliers = fetch_speed_multipliers
+        self._fetch_codex_pricing = fetch_codex_pricing
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         bundled = PriceCatalog.load_default().payload
@@ -52,12 +54,12 @@ class PricingStore:
         with self._lock:
             self._capture(self.catalog())
 
-    def _capture(self, catalog: PriceCatalog) -> None:
+    def _capture(self, catalog: PriceCatalog, *, pending_only: bool = False) -> None:
         payload = copy.deepcopy(catalog.payload)
         payload["snapshot_source"] = self.database.get_pricing_catalog()["source"]
         payload["snapshot_overrides"] = sorted(self.database.get_pricing_overrides())
         self.database.record_price_revision(payload, datetime.now(UTC).isoformat())
-        self.database.capture_price_snapshots()
+        self.database.capture_price_snapshots(pending_only=pending_only)
 
     def prepare_events(self, events: list[dict], mode: str) -> list[dict]:
         prepared, _ = self.prepare_report_events(events, mode)
@@ -69,12 +71,13 @@ class PricingStore:
         """Prepare snapshots and return the same current catalog for the report."""
         with self._lock:
             current = self.catalog()
-            self._capture(current)
+            # Inserts queue their own snapshots. Leave full backfills to explicit captures.
+            self._capture(current, pending_only=True)
             snapshots, revisions = self.database.price_snapshot_data(
                 [event["event_id"] for event in events]
             )
             catalogs = {
-                key: PriceCatalog(json.loads(row["payload_json"]))
+                key: PriceCatalog(json.loads(row["payload_json"]), credit_rates=current.credit_rates)
                 for key, row in revisions.items()
             }
             first_known: dict[str, dict | None] = {}
@@ -120,7 +123,9 @@ class PricingStore:
                                     # Keep a manual price decision from the first known revision.
                                     if key in known.payload.get("snapshot_overrides", []):
                                         payload.setdefault("snapshot_overrides", []).append(key)
-                                    backfilled_catalogs[cache_key] = PriceCatalog(payload)
+                                    backfilled_catalogs[cache_key] = PriceCatalog(
+                                        payload, credit_rates=current.credit_rates,
+                                    )
                                 event["_price_catalog"] = backfilled_catalogs[cache_key]
                                 event["price_snapshot"].update(
                                     inferred=True, backfilled_revision_id=first["id"],
@@ -172,6 +177,10 @@ class PricingStore:
 
     def _cached_speed_multipliers(self) -> dict[str, Any] | None:
         cached = self.database.get_metadata(SPEED_CACHE_KEY)
+        return json.loads(cached) if cached is not None else None
+
+    def _cached_credit_rates(self) -> dict[str, Any] | None:
+        cached = self.database.get_metadata(CREDIT_CACHE_KEY)
         return json.loads(cached) if cached is not None else None
 
     @staticmethod
@@ -227,7 +236,10 @@ class PricingStore:
                 for model, rates in (speed or {}).get("models", {}).items()
                 if "fast" in rates
             }
-            return PriceCatalog(payload, subscription_fast_multipliers=subscription_fast)
+            return PriceCatalog(
+                payload, subscription_fast_multipliers=subscription_fast,
+                credit_rates=CreditRates.from_cache(self._cached_credit_rates(), speed),
+            )
 
     @staticmethod
     def _rates(entry: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -299,6 +311,7 @@ class PricingStore:
                 "refresh_error": row["refresh_error"],
                 "models": items,
                 "speed_multipliers": self._cached_speed_multipliers(),
+                "credit_rates": self._cached_credit_rates(),
             }
 
     def set_override(self, model: str, values: dict[str, Decimal | None]) -> None:
@@ -340,30 +353,84 @@ class PricingStore:
             return self._fetch_models_override()
         return fetch_catalog(proxy_url=saved_proxy_url(self.database))
 
+    def _refresh_codex_pricing(self, now: datetime, failed: dict[str, str]) -> dict[str, bool]:
+        """Download once and keep each last good table if the other changes format."""
+        updated = {"speed_multipliers_updated": False, "credit_rates_updated": False}
+        if self._fetch_codex_pricing is None:
+            return updated
+        try:
+            document = self._fetch_codex_pricing()
+        except (httpx.HTTPError, UnicodeError, ValueError, TypeError) as exc:
+            failed["ChatGPT Learn"] = str(exc)
+            return updated
+
+        tables = {}
+        try:
+            tables[SPEED_CACHE_KEY] = {
+                "source_url": SPEED_PRICING_SOURCE, "models": parse_speed_multipliers(document),
+            }
+            updated["speed_multipliers_updated"] = True
+        except (ValueError, TypeError) as exc:
+            failed["ChatGPT Learn"] = str(exc)
+        try:
+            rates = parse_credit_rates(document)
+            # A model can disappear from the live page while its calls are retained.
+            previous = (self._cached_credit_rates() or {}).get("models", {})
+            tables[CREDIT_CACHE_KEY] = {
+                "source_url": CREDIT_PRICING_SOURCE, "models": previous | rates,
+            }
+            updated["credit_rates_updated"] = True
+        except (ValueError, TypeError) as exc:
+            failed["ChatGPT Learn (credits)"] = str(exc)
+        if tables:
+            with self._lock:
+                self.database.set_metadata_many({
+                    key: json.dumps({**table, "fetched_at": now.isoformat()}, ensure_ascii=False)
+                    for key, table in tables.items()
+                })
+        return updated
+
     def refresh_on_startup(
         self, timezone: str, *, now: datetime | None = None,
     ) -> dict[str, Any] | None:
         instant = now or datetime.now(UTC)
+
+        def fresh(entry):
+            return entry is not None and timedelta(0) <= (
+                instant - datetime.fromisoformat(entry["fetched_at"])
+            ) < timedelta(hours=24)
+
         cache = self._cached_models()
-        speed_cache = self._cached_speed_multipliers()
-        speed_current = self._fetch_speed_multipliers is None or (
-            speed_cache is not None
-            and timedelta(0) <= instant - datetime.fromisoformat(speed_cache["fetched_at"])
-            < timedelta(hours=24)
-        )
-        if cache:
-            elapsed = instant - datetime.fromisoformat(cache["fetched_at"])
-            missing = False
-            for model in self.database.distinct_models():
+        prices_current = fresh(cache)
+        if prices_current:
+            discovered = self.database.distinct_models()
+            for model in discovered:
                 try:
                     parse_model(self._canonical_model(model), cache["catalog"])
                 except (TypeError, ValueError):
-                    missing = True
+                    prices_current = False
                     break
-            if timedelta(0) <= elapsed < timedelta(hours=24) and not missing and speed_current:
+        if prices_current:
+            if self._fetch_codex_pricing is None:
+                return None
+            speeds = self._cached_speed_multipliers()
+            tokens = self._cached_credit_rates()
+            rates = CreditRates.from_cache(tokens, speeds)
+            if fresh(speeds) and fresh(tokens) and all(
+                credit_model(model) in rates.models for model in discovered
+            ):
                 return None
         if not self.database.claim_pricing_refresh(instant):
             return None
+        if prices_current:
+            # A new credit rate may be published later than its API dollar price.
+            with self._refresh_lock:
+                failed = {}
+                updated = self._refresh_codex_pricing(instant, failed)
+                return {
+                    "updated_models": [], "failed_models": failed, "unavailable_models": [],
+                    "fetched_at": cache["fetched_at"], **updated,
+                }
         return self.refresh(now=instant)
 
     def refresh(self, *, now: datetime | None = None) -> dict[str, Any]:
@@ -407,18 +474,7 @@ class PricingStore:
                 except (TypeError, ValueError) as exc:
                     failed[model] = str(exc)
 
-            speed_updated = False
-            if self._fetch_speed_multipliers is not None:
-                try:
-                    speed_models = self._fetch_speed_multipliers()
-                    self.database.set_metadata(SPEED_CACHE_KEY, json.dumps({
-                        "fetched_at": now.isoformat(),
-                        "source_url": SPEED_PRICING_SOURCE,
-                        "models": speed_models,
-                    }, ensure_ascii=False))
-                    speed_updated = True
-                except (httpx.HTTPError, UnicodeError, ValueError, TypeError) as exc:
-                    failed["ChatGPT Learn"] = str(exc)
+            codex_updated = self._refresh_codex_pricing(now, failed)
 
             fetched_at = now.isoformat() if updated else row["fetched_at"]
             if updated:
@@ -439,5 +495,5 @@ class PricingStore:
                 "failed_models": failed,
                 "unavailable_models": unavailable,
                 "fetched_at": fetched_at,
-                "speed_multipliers_updated": speed_updated,
+                **codex_updated,
             }

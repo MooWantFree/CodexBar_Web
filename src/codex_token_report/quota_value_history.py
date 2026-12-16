@@ -183,7 +183,7 @@ class QuotaValueHistory:
         key = self._key(account_key)
         if key is None:
             return result
-        with self.database.connect() as connection:
+        with self.database.history_reader() as connection:
             current = self._current_ids(connection, key, current_quota)
             placeholders = ",".join("?" for _ in current)
             is_current = f"id IN ({placeholders})" if current else "0"
@@ -230,7 +230,7 @@ class QuotaValueHistory:
         key = self._key(account_key)
         if key is None or not isinstance(cycle_id, int) or isinstance(cycle_id, bool) or cycle_id <= 0:
             return None
-        with self.database.connect() as connection:
+        with self.database.history_reader() as connection:
             rows = connection.execute(
                 """SELECT c.id AS cycle_id, o.payload_json FROM quota_value_cycles c
                 JOIN quota_value_observations o ON o.cycle_id = c.id AND o.account_key = c.account_key
