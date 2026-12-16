@@ -1,6 +1,8 @@
 from decimal import Decimal
 
+from codex_token_report.credit_rates import CreditRates
 from codex_token_report.pricing import PriceCatalog
+from codex_token_report.reports import build_report
 
 
 def test_sol_price_uses_cached_as_subset_of_input() -> None:
@@ -70,6 +72,59 @@ def test_unknown_model_is_not_silently_priced() -> None:
     assert result.api_usd is None
     assert result.codex_credits is None
     assert result.model_known is False
+
+
+def test_credit_only_model_uses_purchased_fast_rate_without_api_prices():
+    model = "gpt-future-astra"
+    rates = CreditRates(models={model: (7.3, 0.73, 36.5)}, fast={model: 2.25})
+    catalog = PriceCatalog(
+        PriceCatalog.load_default().payload, credit_rates=rates,
+        subscription_fast_multipliers={model: 3},
+    )
+    result = catalog.calculate(
+        model=f"openai/{model}-2026-12-17", service_tier="fast",
+        input_tokens=1_000_000, cached_input_tokens=800_000, cache_write_input_tokens=50_000,
+        output_tokens=20_000,
+    )
+    assert result.api_usd is result.standard_api_usd is None
+    assert result.standard_codex_credits == Decimal("2.774")
+    assert result.credit_tier_multiplier == Decimal("2.25")
+    assert result.codex_credits == Decimal("6.2415")
+    assert model not in catalog.payload["models"]
+
+
+def test_dynamic_credits_do_not_infer_unknown_rates_or_tiers_from_api_prices():
+    payload = PriceCatalog.load_default().payload
+    model = "gpt-6-astra"
+    payload["models"][model].update(manual_price_override=True, api_fast_multiplier=4)
+    rates = CreditRates(models={model: (12, 1, 45)}, fast={})
+    catalog = PriceCatalog(payload, credit_rates=rates)
+    tokens = {"input_tokens": 1_000, "cached_input_tokens": 0,
+              "cache_write_input_tokens": 0, "output_tokens": 0}
+    assert catalog.calculate(model=model, **tokens).codex_credits == Decimal("0.012")
+    for tier in ("priority", "unknown"):
+        result = catalog.calculate(model=model, service_tier=tier, **tokens)
+        assert result.api_usd == PriceCatalog(payload).calculate(
+            model=model, service_tier=tier, **tokens,
+        ).api_usd
+        assert result.codex_credits is result.credit_tier_multiplier is None
+    assert catalog.calculate(model="gpt-5.5", **tokens).codex_credits is None
+    assert catalog.calculate(model=f"other/{model}", **tokens).codex_credits is None
+
+
+def test_report_uses_event_timestamp_for_purchased_credits():
+    rates = CreditRates(models={"gpt-5.6-sol": (125, 12.5, 750)}, fast={})
+    catalog = PriceCatalog(PriceCatalog.load_default().payload, credit_rates=rates)
+    events = [
+        {"timestamp_utc": f"{day}T00:00:00Z", "local_date": day, "model": "gpt-5.6",
+         "service_tier": "standard", "input_tokens": 1_000_000, "cached_input_tokens": 0,
+         "cache_write_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
+        for day in ("2026-11-21", "2026-11-30", "2026-12-09")
+    ]
+    report = build_report(events, catalog, start=None, end=None)
+    assert [row["credits_known"] for row in report["daily"]] == [100, 0, 125]
+    assert report["total"]["credits_known"] == 225
+    assert report["total"]["unknown_credit_calls"] == 1
 
 
 def test_legacy_snapshot_repairs_fast_default_without_changing_standard_or_overrides():

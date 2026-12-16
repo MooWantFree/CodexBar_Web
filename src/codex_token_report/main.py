@@ -27,7 +27,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import AwareDatetime, BaseModel, field_validator
 from watchfiles import Change, awatch
 
-from .codex_speed import fetch_speed_multipliers
+from .codex_speed import fetch_pricing_document
 from .config import CODEX_HOME_METADATA_KEY, Settings, load_saved_settings, validate_codex_home
 from .db import Database
 from .folder_picker import FolderPicker
@@ -227,7 +227,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     active_settings = load_saved_settings(active_settings, database)
     pricing = PricingStore(
         database=database,
-        fetch_speed_multipliers=lambda: fetch_speed_multipliers(
+        fetch_codex_pricing=lambda: fetch_pricing_document(
             proxy_url=saved_proxy_url(database),
         ),
     )
@@ -374,7 +374,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     error = "; ".join(
                         f"{model}: {message}" for model, message in result["failed_models"].items()
                     ) or None
-                    updated = result["updated_models"] or result["speed_multipliers_updated"]
+                    updated = (result["updated_models"] or result["speed_multipliers_updated"]
+                               or result["credit_rates_updated"])
                     state = "partial" if error and updated else "error" if error else "complete"
                 application.state.pricing_refresh_status.update(state=state, error=error)
             except asyncio.CancelledError:
@@ -831,12 +832,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/quota/value")
     async def quota_value(
         price_mode: Literal["current", "snapshot"] = Query(default="snapshot"),
+        include_credits: bool = Query(default=True),
     ) -> dict:
         def value_report(service):
             # Reuse the latest snapshot; navigation does not need another live read.
-            snapshot = service.cached or QuotaService._empty("unavailable", "请先读取账号额度。")
-            report = service.saved_value(price_mode=price_mode)
+            report = service.saved_value(price_mode=price_mode, include_credits=include_credits)
             if report is None:
+                snapshot = service.cached or QuotaService._empty("unavailable", "请先读取账号额度。")
                 report = build_quota_value_report(
                     snapshot, database, pricing,
                     price_mode=price_mode, timezone=active_settings.timezone,
@@ -844,7 +846,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 report.update({name: snapshot.get(name) for name in (
                     "history_mode", "history_label", "history_fetched_at",
                 )})
-                report = service.live_credit_values(snapshot, report)
+                if include_credits:
+                    report = service.live_credit_values(snapshot, report)
             return report
 
         report = await quota_operation(value_report)
@@ -855,6 +858,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/quota/value/history")
     async def quota_value_history(
         price_mode: Literal["current", "snapshot"] = Query(default="snapshot"),
+        include_credits: bool = Query(default=True),
         offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=100),
         include_current: bool = Query(default=True),
         current_window_minutes: int | None = Query(
@@ -865,6 +869,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return await quota_operation(
                 "value_records", price_mode=price_mode, offset=offset, limit=limit,
                 include_current=include_current, current_window_minutes=current_window_minutes,
+                include_credits=include_credits,
             )
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=503, detail="额度历史读取失败，请稍后重试。") from exc
@@ -872,10 +877,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/quota/value/history/{cycle_id}")
     async def quota_value_observations(
         cycle_id: int, price_mode: Literal["current", "snapshot"] = Query(default="snapshot"),
+        include_credits: bool = Query(default=True),
     ) -> dict:
         try:
             result = await quota_operation(
                 "value_observations", cycle_id=cycle_id, price_mode=price_mode,
+                include_credits=include_credits,
             )
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=503, detail="额度读数历史读取失败，请稍后重试。") from exc

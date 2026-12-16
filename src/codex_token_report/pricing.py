@@ -8,6 +8,8 @@ from decimal import Decimal
 from importlib.resources import files
 from typing import Any
 
+from .credit_rates import CreditRates, credit_model
+
 # API dollar multipliers, maintained separately from subscription credit pricing.
 # CodexBar-style table, supplemented by Sol's published model-card Fast rates.
 # https://developers.openai.com/api/docs/models/gpt-6-sol
@@ -39,6 +41,7 @@ class PriceResult:
 class PriceCatalog:
     def __init__(
         self, payload: dict[str, Any], *, subscription_fast_multipliers: dict[str, float] | None = None,
+        credit_rates: CreditRates | None = None,
     ) -> None:
         payload = copy.deepcopy(payload)
         # Repair the former implicit 1x default when reading old snapshots. Preserve
@@ -64,6 +67,7 @@ class PriceCatalog:
         self.models = dict(payload["models"])
         self.aliases = dict(payload.get("aliases", {}))
         self.context = dict(payload["context"])
+        self.credit_rates = credit_rates
         self._subscription_fast_multipliers = {
             model: Decimal(str(rate)) for model, rate in (subscription_fast_multipliers or {}).items()
         }
@@ -115,6 +119,43 @@ class PriceCatalog:
             and key not in self.payload.get("snapshot_overrides", [])
         )
 
+    def _credit_price(
+        self, entry: dict[str, Any] | None, model: str | None, tier: str, timestamp: str | None,
+        inputs: int, cached: int, written: int, output: int,
+    ) -> tuple[Decimal | None, Decimal | None]:
+        """Return the Standard credit cost and purchased-credit speed multiplier."""
+        if self.credit_rates is not None:
+            key = credit_model(model or "")
+            rates = self.credit_rates.standard(key, timestamp)
+            if rates is None or tier == "unknown":
+                return None, None
+            # Purchased credits count cache writes as ordinary input, independently
+            # of the API catalog's cache-write and long-context prices.
+            cached = min(cached, inputs)
+            standard = (
+                (inputs - cached) * Decimal(str(rates[0]))
+                + cached * Decimal(str(rates[1]))
+                + output * Decimal(str(rates[2]))
+            ) / 1_000_000
+            fast = self.credit_rates.fast.get(key)
+        else:
+            # Standalone catalogs without the public rate table retain their original terms.
+            if entry is None:
+                return None, Decimal(1)
+            credit = entry.get("codex_credits")
+            standard = None
+            if credit and (written == 0 or credit.get("cache_write") is not None):
+                standard = (
+                    max(0, inputs - cached - written) * Decimal(str(credit["input"]))
+                    + cached * Decimal(str(credit["cached_input"]))
+                    + written * Decimal(str(credit.get("cache_write") or 0))
+                    + output * Decimal(str(credit["output"]))
+                ) / self.basis_tokens
+            fast = entry.get("credit_fast_multiplier")
+        if tier == "priority":
+            return standard, Decimal(str(fast)) if fast is not None else None
+        return standard, Decimal(1)
+
     def calculate(
         self,
         *,
@@ -124,6 +165,7 @@ class PriceCatalog:
         cache_write_input_tokens: int,
         output_tokens: int,
         service_tier: str | None = "standard",
+        timestamp_utc: str | None = None,
     ) -> PriceResult:
         normalized_model = self.normalize_model(model)
         entry = self.models.get(normalized_model)
@@ -136,18 +178,27 @@ class PriceCatalog:
         tier_known = normalized_tier in {"standard", "priority"}
         if not tier_known:
             normalized_tier = "unknown"
+        standard_codex_credits, credit_tier_multiplier = self._credit_price(
+            entry, model, normalized_tier, timestamp_utc, input_tokens, cached_input_tokens,
+            cache_write_input_tokens, output_tokens,
+        )
+        codex_credits = (
+            standard_codex_credits * credit_tier_multiplier
+            if standard_codex_credits is not None and credit_tier_multiplier is not None
+            else None
+        )
         if entry is None:
             return PriceResult(
                 None,
+                codex_credits,
                 None,
-                None,
-                None,
+                standard_codex_credits,
                 is_long,
                 False,
                 normalized_tier,
                 tier_known,
                 Decimal(1),
-                Decimal(1),
+                credit_tier_multiplier,
             )
 
         uncached = max(0, input_tokens - cached_input_tokens - cache_write_input_tokens)
@@ -186,28 +237,6 @@ class PriceCatalog:
         api_usd = (
             standard_api_usd * api_tier_multiplier
             if api_price_complete and api_tier_multiplier is not None else None
-        )
-
-        credit = entry.get("codex_credits")
-        standard_codex_credits: Decimal | None = None
-        if credit and (cache_write_input_tokens == 0 or credit.get("cache_write") is not None):
-            credit_write_rate = credit.get("cache_write") or 0
-            standard_codex_credits = (
-                Decimal(uncached) * Decimal(str(credit["input"]))
-                + Decimal(cached_input_tokens) * Decimal(str(credit["cached_input"]))
-                + Decimal(cache_write_input_tokens) * Decimal(str(credit_write_rate))
-                + Decimal(output_tokens) * Decimal(str(credit["output"]))
-            ) / self.basis_tokens
-        raw_credit_multiplier = entry.get("credit_fast_multiplier")
-        credit_tier_multiplier = Decimal(1)
-        if normalized_tier == "priority":
-            credit_tier_multiplier = (
-                Decimal(str(raw_credit_multiplier)) if raw_credit_multiplier is not None else None
-            )
-        codex_credits = (
-            standard_codex_credits * credit_tier_multiplier
-            if standard_codex_credits is not None and credit_tier_multiplier is not None
-            else None
         )
 
         return PriceResult(

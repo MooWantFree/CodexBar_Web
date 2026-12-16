@@ -10,7 +10,8 @@ from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from threading import Lock
 
-from .credit_rates import credit_charge
+from .codex_speed import SPEED_CACHE_KEY
+from .credit_rates import BUNDLED_RATES, CREDIT_CACHE_KEY, CreditRates, credit_charge
 from .quota_credit_fit import SAMPLE_POINTS, Sample, fit_weights
 from .quota_history import BOUNDARY_TOLERANCE
 
@@ -35,7 +36,7 @@ class Cycle:
 class UsageIndex:
     """Prefix sums make a month of historical snapshots a single pass over usage."""
 
-    def __init__(self, connection, first, last):
+    def __init__(self, connection, first, last, rates: CreditRates):
         self.series = {}
         self.times = []
         lo = datetime.fromtimestamp(first, UTC).replace(microsecond=0)
@@ -46,7 +47,7 @@ class UsageIndex:
             WHERE timestamp_utc >= ? AND timestamp_utc < ? ORDER BY timestamp_utc
         """, (lo.isoformat(), hi.isoformat())):
             stamp, name, tier, inputs, cached, output = row
-            model, amount = credit_charge(name, tier, inputs, cached, output, stamp)
+            model, amount = credit_charge(name, tier, inputs, cached, output, stamp, rates)
             times, sums = self.series.setdefault(model, ([], [0.]))
             instant = datetime.fromisoformat(stamp).timestamp()
             self.times.append(instant)
@@ -101,7 +102,7 @@ def _samples(index, readings):
 
 
 class CreditAnalysis:
-    def __init__(self, connection, account, through=0.):
+    def __init__(self, connection, account, through=0., rates: CreditRates = BUNDLED_RATES):
         self.cycles = {}
         self.fits = {}
         self.through = through
@@ -160,7 +161,7 @@ class CreditAnalysis:
                     cycle.readings.insert(0, Reading(*earlier))
         first = min(min(c.start, c.readings[0].time) for c in self.cycles.values())
         self.through = max(through, max(c.readings[-1].time for c in self.cycles.values()))
-        self.usage = UsageIndex(connection, first, self.through)
+        self.usage = UsageIndex(connection, first, self.through, rates)
         foreign = {r[0] for r in connection.execute("""
             SELECT DISTINCT fetched_at FROM quota_value_observations
             WHERE account_key != ? AND fetched_at BETWEEN ? AND ?
@@ -262,9 +263,15 @@ class QuotaCredits:
             return report
         fetched = report.get("fetched_at")
         through = datetime.fromisoformat(fetched).timestamp() if fetched else 0.
-        with self.lock, self.database.connect() as connection:
+        with self.lock, self.database.history_reader() as connection:
             connection.execute("BEGIN")
-            signature = (account, *connection.execute("""
+            # Rates can arrive after a scan, without any new quota readings.
+            cached = {key: json.loads(value) for key, value in connection.execute(
+                "SELECT key, value FROM metadata WHERE key IN (?, ?)",
+                (CREDIT_CACHE_KEY, SPEED_CACHE_KEY),
+            )}
+            rates = CreditRates.from_cache(cached.get(CREDIT_CACHE_KEY), cached.get(SPEED_CACHE_KEY))
+            signature = (account, rates, *connection.execute("""
                 SELECT (SELECT MAX(id) FROM quota_value_observations),
                        (SELECT value FROM metadata WHERE key='last_scan')
             """).fetchone())
@@ -274,7 +281,7 @@ class QuotaCredits:
             if has_archive:
                 signature += (connection.execute("SELECT MAX(id) FROM quota_account_reads").fetchone()[0],)
             if signature != self.signature or through > self.analysis.through:
-                self.analysis = CreditAnalysis(connection, account, through)
+                self.analysis = CreditAnalysis(connection, account, through, rates)
                 self.signature = signature
             analysis = self.analysis
         return analysis.attach(report)

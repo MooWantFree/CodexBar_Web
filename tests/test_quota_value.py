@@ -163,7 +163,7 @@ def test_overlapping_windows_use_one_fetch_and_prepare_without_a_combined_total(
     })
     calls = {"fetch": 0, "prepare": 0}
     original_fetch = database.fetch_events
-    original_prepare = pricing.prepare_events
+    original_prepare = pricing.prepare_report_events
 
     def fetch(*args, **kwargs):
         calls["fetch"] += 1
@@ -174,7 +174,7 @@ def test_overlapping_windows_use_one_fetch_and_prepare_without_a_combined_total(
         return original_prepare(*args, **kwargs)
 
     monkeypatch.setattr(database, "fetch_events", fetch)
-    monkeypatch.setattr(pricing, "prepare_events", prepare)
+    monkeypatch.setattr(pricing, "prepare_report_events", prepare)
     result = build(local_store, reading)
     assert [row["total"]["calls"] for row in result["windows"]] == [1, 2]
     assert calls == {"fetch": 1, "prepare": 1}

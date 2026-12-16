@@ -4,7 +4,7 @@ from threading import Thread
 import pytest
 from fastapi.testclient import TestClient
 
-from codex_token_report.codex_speed import fetch_speed_multipliers
+from codex_token_report.codex_speed import fetch_pricing_document
 from codex_token_report.config import Settings
 from codex_token_report.main import create_app
 from codex_token_report.models_dev import fetch_catalog
@@ -45,7 +45,7 @@ def test_save_proxy_persists_and_routes_both_pricing_sources(tmp_path, monkeypat
 
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setattr("codex_token_report.pricing_store.fetch_catalog", fetch_catalog)
-    monkeypatch.setattr("codex_token_report.main.fetch_speed_multipliers", fetch_speed_multipliers)
+    monkeypatch.setattr("codex_token_report.main.fetch_pricing_document", fetch_pricing_document)
     settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data")
     with ThreadingHTTPServer(("127.0.0.1", 0), RejectingProxy) as listener:
         worker = Thread(target=listener.serve_forever, daemon=True)

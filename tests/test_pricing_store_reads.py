@@ -100,3 +100,25 @@ def test_prepared_report_reuses_current_catalog(tmp_path, monkeypatch, mode):
     assert report_catalog is current
     assert events[0]["price_snapshot"]["source"] == "bundled"
     assert ("_price_catalog" in events[0]) == (mode == "snapshot")
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "current"])
+def test_report_reads_only_capture_queued_calls(tmp_path, monkeypatch, mode):
+    database = Database(tmp_path / "usage.sqlite3")
+    capture = database.capture_price_snapshots
+    pending_flags = []
+
+    def track_capture(*, pending_only=False):
+        pending_flags.append(pending_only)
+        capture(pending_only=pending_only)
+
+    monkeypatch.setattr(database, "capture_price_snapshots", track_capture)
+    store = PricingStore(database=database)
+    _insert_event(database)
+    first = store.prepare_events(database.fetch_events(), mode)
+    repeated = store.prepare_events(database.fetch_events(), mode)
+    assert repeated[0]["price_snapshot"] == first[0]["price_snapshot"]
+    with database.connect() as connection:
+        assert connection.execute("SELECT 1 FROM price_snapshot_pending").fetchone() is None
+    store.capture()
+    assert pending_flags == [False, True, True, False]

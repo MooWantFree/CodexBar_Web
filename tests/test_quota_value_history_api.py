@@ -69,6 +69,52 @@ def history_app(tmp_path, monkeypatch):
     return app, TestClient(app), state, settings, fetch
 
 
+@pytest.mark.parametrize("offline", [False, True])
+def test_dollar_only_requests_skip_credit_analysis_and_preserve_values(
+    history_app, monkeypatch, offline,
+):
+    app, client, state, _, _ = history_app
+    service = app.state.quota
+    credits = service.value_history.credits
+    enrich = credits.enrich
+    calls = []
+
+    def track_analysis(key, report):
+        assert not service.lock.locked()
+        calls.append(key)
+        return enrich(key, report)
+
+    monkeypatch.setattr(credits, "enrich", track_analysis)
+    client.get("/api/quota")
+    if offline:
+        state["error"] = True
+        client.post("/api/quota/refresh")
+
+    base = "/api/quota/value"
+    current = client.get(f"{base}?include_credits=false").json()
+    history = client.get(f"{base}/history?include_credits=false").json()
+    cycle_id = history["cycles"][0]["id"]
+    detail = client.get(f"{base}/history/{cycle_id}?include_credits=false").json()
+    assert calls == []
+    assert bool(current.get("saved")) == offline
+    assert current["windows"][0]["total"]["api_usd_known"] == pytest.approx(0.004)
+
+    for path, rows, dollars in (
+        (base, "windows", current),
+        (f"{base}/history", "cycles", history),
+        (f"{base}/history/{cycle_id}", "observations", detail),
+    ):
+        assert dollars["history_mode"] == ("offline" if offline else "verified")
+        complete = client.get(path).json()
+        assert complete.pop("credit_fits")
+        assert complete[rows][0].pop("credit_estimate")
+        if rows == "observations":
+            assert complete["cycle"].pop("credit_estimate")
+        assert complete == dollars
+    assert calls == ["account-a"] * 3
+    assert state["calls"] == (2 if offline else 1)
+
+
 def test_refresh_records_previous_cycle_percentage_and_spent_amount(history_app):
     app, client, state, settings, fetch = history_app
     assert client.get("/api/quota/value/history").json()["cycles"] == []

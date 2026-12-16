@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+import sys
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -360,6 +362,15 @@ class Database:
         connection = sqlite3.connect(self.path, timeout=30)
         connection.row_factory = sqlite3.Row
         return connection
+
+    @contextmanager
+    def history_reader(self) -> Iterator[sqlite3.Connection]:
+        # Quota history follows indexes into many scattered observation and usage
+        # pages. Map up to 1 GiB on demand and release the mapping after each read.
+        with closing(self.connect()) as connection:
+            if sys.maxsize > 2**32:
+                connection.execute("PRAGMA mmap_size = 1073741824")
+            yield connection
 
     def file_is_current(self, source_file: str, mtime_ns: int, size_bytes: int) -> bool:
         with self.connect() as connection:
@@ -822,13 +833,16 @@ class Database:
         return len(event_list)
 
     def set_metadata(self, key: str, value: str) -> None:
+        self.set_metadata_many({key: value})
+
+    def set_metadata_many(self, values: dict[str, str]) -> None:
         with self.connect() as connection:
-            connection.execute(
+            connection.executemany(
                 """
                 INSERT INTO metadata(key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
-                (key, value),
+                values.items(),
             )
 
     def get_metadata(self, key: str) -> str | None:

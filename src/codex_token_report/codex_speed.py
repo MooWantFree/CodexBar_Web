@@ -98,7 +98,7 @@ def parse_speed_multipliers(markdown: str) -> dict[str, Any]:
     return models
 
 
-def fetch_speed_multipliers(*, proxy_url: str | None = None) -> dict[str, Any]:
+def fetch_pricing_document(*, proxy_url: str | None = None) -> str:
     with httpx.Client(timeout=10.0, proxy=proxy_url) as client, client.stream(
         "GET", SPEED_PRICING_URL, headers={"User-Agent": "codex-token-report"},
     ) as response:
@@ -107,5 +107,5 @@ def fetch_speed_multipliers(*, proxy_url: str | None = None) -> dict[str, Any]:
         for chunk in response.iter_bytes():
             body.extend(chunk)
             if len(body) > 1_000_000:
-                raise ValueError("OpenAI speed pricing document is too large")
-    return parse_speed_multipliers(body.decode("utf-8"))
+                raise ValueError("OpenAI pricing document is too large")
+    return body.decode("utf-8").replace("\r\n", "\n")

@@ -48,6 +48,45 @@ beforeEach(() => {
 });
 
 describe("quota saved history", () => {
+  it("loads dollars without fitting credits and fills the open reading list on demand", async () => {
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const units = [];
+    vi.stubGlobal("fetch", vi.fn(async path => {
+      const url = new URL(path, "http://localhost");
+      const include = url.searchParams.get("include_credits");
+      units.push(include);
+      if (include === "true") await pending;
+      const row = include === "true"
+        ? { ...cycle, credit_estimate: { used: 125, per_percent: 5, full: 500 } } : cycle;
+      if (url.pathname.endsWith("/history/1")) return response({ status: "ready", cycle: row, observations: [row] });
+      if (url.pathname.endsWith("/history")) return response(historyResponse([row]));
+      return response({ status: "ready", fetched_at: savedAt, windows: [row] });
+    }));
+    mount(<QuotaValuePage />, liveQuota);
+    fireEvent.click(await screen.findByText("View readings"));
+    fireEvent.click(await screen.findByText("Reading list"));
+    const list = document.querySelector(".quota-value-reading-list");
+    expect(list.textContent).toContain("$8.00");
+    expect(units).toEqual(["false", "false", "false"]);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Credits" }));
+    expect(document.querySelector("#quotaValueWindows").getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByRole("tabpanel").textContent).not.toContain("$8.00");
+    await act(async () => { release(); });
+    await waitFor(() => expect(screen.getAllByText("125")).toHaveLength(3));
+    expect(list.open).toBe(true);
+    expect(list.textContent).toContain("125");
+
+    fireEvent.click(screen.getByRole("tab", { name: "USD" }));
+    expect(list.textContent).toContain("$8.00");
+    fireEvent.click(screen.getByRole("tab", { name: "Credits" }));
+    expect(list.textContent).toContain("125");
+    expect(units).toEqual(["false", "false", "false", "true", "true", "true"]);
+    fireEvent.click(document.querySelector("#quotaValueHistoryDetail button"));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "View readings" }));
+  });
+
   it("switches current, historical, and open reading estimates together without reloading them", async () => {
     const row = { ...cycle, credit_estimate: {
       used: 2000.2525, per_percent: 80.0101, full: 8001.01, remaining: 6000.7575,
@@ -129,6 +168,11 @@ describe("quota saved history", () => {
     expect(readings.tBodies[0].rows[0].cells[publicColumn].textContent).toBe("—");
     expect(panel.textContent).not.toContain("$");
     expect(screen.getByText(/Last successful read at/).textContent).toContain("latest model weights");
+    expect(fetch.mock.calls.map(([path]) => new URLSearchParams(path.split("?")[1]).get("include_credits")))
+      .toEqual(["true", "true", "true"]);
+    fireEvent.click(screen.getByRole("tab", { name: "USD" }));
+    expect(document.querySelector("#quotaValueObservationTable").textContent).toContain("$8.00");
+    expect(fetch.mock.calls).toHaveLength(3);
   });
   it.each([
     [true, "Included usage available"],

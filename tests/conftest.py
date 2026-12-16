@@ -12,12 +12,21 @@ def isolate_pricing_network(monkeypatch):
         raise ValueError("Pricing network is disabled in tests")
 
     monkeypatch.setattr("codex_token_report.pricing_store.fetch_catalog", disabled_catalog)
-    monkeypatch.setattr("codex_token_report.main.fetch_speed_multipliers", lambda **_: {
-        "gpt-6.1-sol": {
-            "display_name": "GPT-6.1 Sol",
-            "fast": {"included_usage": 2.5, "credits": 2.0},
-        },
-    })
+    monkeypatch.setattr("codex_token_report.main.fetch_pricing_document", lambda **_: """
+## Speed multipliers
+Fast
+| Model | Included usage | Credits / PAYG |
+| --- | --- | --- |
+| GPT-6.1 Sol | 2.5x | 2x |
+Ultrafast
+| Model | Included usage | Credits / PAYG |
+| --- | --- | --- |
+| GPT-6.1 Sol | 8x | 6x |
+## Token rates
+| Credits per 1M tokens | Input Tokens | Cached input tokens | Output Tokens |
+| --- | --- | --- | --- |
+| GPT-6.1 Sol | 50 credits | 2.5 credits | 250 credits |
+""")
 
 
 @pytest.fixture
