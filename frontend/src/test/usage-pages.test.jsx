@@ -21,7 +21,9 @@ const json = data => ({ok: true, json: async () => data});
 
 function Probe() {
   const location = useLocation(), dashboard = useDashboard();
-  return <><output data-testid="url">{location.search}</output><button onClick={() => dashboard.setRange({start: '2026-09-01', grain: 'hourly'})}>Change range</button></>;
+  return <><output data-testid="url">{location.search}</output>
+    <button onClick={() => dashboard.setRange({grain: 'hourly'})}>Show hours</button>
+    <button onClick={() => dashboard.setRange({start: '2026-09-01', grain: 'hourly'})}>Change range</button></>;
 }
 function mount(Page, route = '/sessions', dispatch) {
   const calls = [];
@@ -152,6 +154,18 @@ describe('React analytics pages', () => {
     expect(amounts[1].textContent).toBe('$0.00');
     expect(amounts[1].hasAttribute('title')).toBe(false);
     expect(amounts[1].classList.contains('unknown-cost')).toBe(false);
+  });
+
+  it('switches to hourly data without refetching and still reloads a new range', async () => {
+    const {calls} = mount(DailyPage, '/daily', () => ({total, daily: [day], hourly: [hour]}));
+    const summaries = () => calls.filter(url => url.pathname === '/api/summary');
+    await screen.findByText('2026-10-01');
+    await userEvent.click(screen.getByRole('button', {name: 'Show hours'}));
+    await screen.findByText('10-01 09:00');
+    expect(summaries()).toHaveLength(1);
+    expect(screen.getByRole('link', {name: 'Export CSV'}).href).toContain('grain=hourly');
+    await userEvent.click(screen.getByRole('button', {name: 'Change range'}));
+    await waitFor(() => expect(summaries()).toHaveLength(2));
   });
 
   it('keeps exact ranges, price basis and hourly grain in the CSV export', async () => {

@@ -535,6 +535,25 @@ def _usage_row(response_id: str, ordinal: int) -> dict:
     }
 
 
+def test_incremental_scan_discovers_new_files_and_prices_pending_calls(tmp_path, monkeypatch):
+    scanner, database, rollout = _metadata_scanner(tmp_path, {"id": "main"}, usage=True)
+    database.record_price_revision({"test-price": 1}, "2026-09-19T00:00:00+00:00")
+    scanner.scan()
+    other = rollout.with_name("other.jsonl")
+    other.write_text(_line(_usage_row("other-1", 3)) + "\n", encoding="utf-8")
+    capture = database.capture_price_snapshots
+
+    def pending(*, pending_only):
+        assert pending_only
+        capture(pending_only=True)
+
+    monkeypatch.setattr(database, "capture_price_snapshots", pending)
+    result = scanner.scan(incremental_tiers=True)
+    assert result.discovered_files == 2 and result.scanned_files == 1
+    events = database.fetch_events()
+    assert len(database.price_snapshot_data([e["event_id"] for e in events])[0]) == 2
+
+
 def test_watched_paths_with_partial_line_and_missed_event_match_full_scan(tmp_path: Path) -> None:
     scanner, database, rollout = _metadata_scanner(tmp_path, {"id": "main"}, usage=True)
     reference = Database(tmp_path / "reference.sqlite3")

@@ -117,8 +117,11 @@ export function DashboardProvider({config, children}) {
   const quotaError = quotaQuery.error || (quotaMutation.error && quotaMutation.submittedAt >= quotaQuery.dataUpdatedAt ? quotaMutation.error : null);
   const quota = useMemo(() => offlineQuota(quotaQuery.data, quotaError), [quotaQuery.data, quotaError]);
   const refreshUsage = useCallback(() => client.invalidateQueries({predicate: query => query.queryKey[0] !== 'quota'}), [client]);
+  // Usage responses contain both daily and hourly rows. Keep grain in the URL
+  // and CSV export, but switching the display can reuse the same query.
+  const rangeKey = JSON.stringify({...range, grain: undefined});
   const value = {
-    ...activeConfig, range, setRange, queryString, rangeKey: queryString(),
+    ...activeConfig, range, setRange, queryString, rangeKey,
     quota, quotaLoading: quotaQuery.isPending || (quotaQuery.isFetching && !quotaQuery.data),
     quotaError,
     quotaRefreshing: quotaMutation.isPending,

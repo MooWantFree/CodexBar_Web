@@ -73,11 +73,14 @@ class PricingStore:
             current = self.catalog()
             # Inserts queue their own snapshots. Leave full backfills to explicit captures.
             self._capture(current, pending_only=True)
+            # Range queries already joined the immutable snapshot. Only fetch
+            # newly captured snapshots or events supplied by other callers.
             snapshots, revisions = self.database.price_snapshot_data(
-                [event["event_id"] for event in events]
+                [event["event_id"] for event in events if event.get("revision_id") is None],
+                revision_ids={event["revision_id"] for event in events if event.get("revision_id") is not None},
             )
             catalogs = {
-                key: PriceCatalog(json.loads(row["payload_json"]), credit_rates=current.credit_rates)
+                key: PriceCatalog(row["payload_json"], credit_rates=current.credit_rates)
                 for key, row in revisions.items()
             }
             first_known: dict[str, dict | None] = {}
@@ -85,7 +88,7 @@ class PricingStore:
             backfilled_catalogs: dict[tuple[int, str], PriceCatalog] = {}
             for event in events:
                 event.pop("_price_catalog", None)
-                snapshot = snapshots.get(event["event_id"])
+                snapshot = event if event.get("revision_id") is not None else snapshots.get(event["event_id"])
                 if snapshot:
                     revision = revisions[snapshot["revision_id"]]
                     saved_catalog = catalogs[snapshot["revision_id"]]
@@ -112,7 +115,7 @@ class PricingStore:
                             first = first_known[key]
                             if first:
                                 if key not in first_catalogs:
-                                    first_catalogs[key] = PriceCatalog(json.loads(first["payload_json"]))
+                                    first_catalogs[key] = PriceCatalog(first["payload_json"])
                                 known = first_catalogs[key]
                                 cache_key = (snapshot["revision_id"], key)
                                 if cache_key not in backfilled_catalogs:
@@ -133,6 +136,8 @@ class PricingStore:
                                     source="override" if key in known.payload.get("snapshot_overrides", [])
                                     else known.payload.get("snapshot_source", "unknown"),
                                 )
+                if "revision_id" in event:
+                    del event["revision_id"], event["captured_at"], event["inferred"]
             return events, current
 
     def _base_payload(self) -> dict[str, Any]:

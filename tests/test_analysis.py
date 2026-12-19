@@ -4,7 +4,7 @@ import io
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
+from codex_token_report import main
 from codex_token_report.config import Settings
 from codex_token_report.db import Database
 from codex_token_report.main import create_app
@@ -19,6 +20,7 @@ from codex_token_report.pricing import PriceCatalog
 from codex_token_report.pricing_store import PricingStore
 from codex_token_report.reports import build_report, build_sessions_report
 from codex_token_report.scanner import SessionScanner
+from codex_token_report.summary_hours import SummaryHours
 
 
 def event(key, stamp="2026-09-20T01:02:03+00:00", session="one", **fields):
@@ -43,6 +45,150 @@ def override(store, model="gpt-5.6-sol"):
     store.set_override(model, {"input": Decimal(100), "cached_input": Decimal(20),
                                "cache_write": None, "output": Decimal(200),
                                "api_fast_multiplier": Decimal(3)})
+
+
+def test_summary_reuses_only_completed_hours_and_reprices_changes(tmp_path, monkeypatch):
+    class Clock(datetime):
+        current = datetime.fromisoformat("2026-09-20T02:30:00+00:00")
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+    app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data"))
+    db, pricing = app.state.database, app.state.pricing
+    store_events(db, [
+        event("prior", estimated_work_seconds=0.3),
+        event("live", "2026-09-20T02:00:00+00:00", estimated_work_seconds=0.1),
+    ])
+    client = TestClient(app)
+    batches = []
+    prepare = pricing.prepare_report_events
+
+    def track(events, mode):
+        batches.append([e["event_id"] for e in events])
+        return prepare(events, mode)
+
+    monkeypatch.setattr(pricing, "prepare_report_events", track)
+
+    def check(mode="snapshot"):
+        report = client.get("/api/summary", params={"price_mode": mode}).json()
+        events, catalog = prepare(db.fetch_events(), mode)
+        expected = build_report(events, catalog, start=None, end=None)
+        for key in ("total", "daily", "hourly", "models", "unknown_models", "pricing"):
+            assert report[key] == expected[key]
+        return report
+
+    first = check()
+    assert check() == first
+    assert batches == [["prior", "live"], ["live"]]
+    with db.connect() as connection:
+        db._insert_events(connection, db._event_list([event("new", "2026-09-20T02:05:00+00:00")]))
+    assert check()["total"]["calls"] == 3
+    assert batches[-1] == ["live", "new"]
+    assert client.get("/api/export.csv").status_code == 200
+    assert batches[-1] == ["live", "new"]
+    Clock.current += timedelta(hours=1)
+    check()
+    assert batches[-1] == ["live", "new"]
+    check()
+    assert batches[-1] == []
+    with db.connect() as connection:
+        connection.execute("UPDATE usage_events SET local_date='2026-09-19' WHERE event_id='prior'")
+    assert len(check()["daily"]) == 2
+    assert batches[-1] == ["prior"]
+    check("current")
+    assert batches[-1][0] == "prior"
+    override(pricing)
+    check("current")
+    assert batches[-1][0] == "prior"
+    with db.connect() as connection:
+        connection.execute("INSERT INTO usage_event_exclusions VALUES ('prior','dup',1,'2026-09-20')")
+    assert check("current")["storage"]["events"] == 2
+
+
+def test_hourly_summary_survives_restart_and_only_rebuilds_changed_hours(tmp_path, monkeypatch):
+    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data")
+    app = create_app(settings)
+    db = app.state.database
+    base = datetime.fromisoformat("2025-10-01T00:00:00+00:00")
+    store_events(db, [
+        event(str(i), (base + timedelta(hours=i)).isoformat(), estimated_work_seconds=i / 10)
+        for i in range(100)
+    ])
+    # Simulate a database from before the per-hour change log was installed.
+    with db.connect() as connection:
+        connection.execute("DELETE FROM quota_usage_hours")
+        connection.execute("DELETE FROM metadata WHERE key='summary_hours_seeded'")
+    app = create_app(settings)
+    cache = SummaryHours(app.state.database, app.state.pricing, settings.timezone)
+    cutoff = "2025-11-01T00"
+    for mode in ("current", "snapshot"):
+        spans = cache.warm_ranges(mode, cutoff)
+        assert len(spans) == 2
+        for lower, upper in spans:
+            cache.warm(mode, cutoff, lower, upper)
+        assert not cache.warm_ranges(mode, cutoff)
+
+    app = create_app(settings)
+    client = TestClient(app)
+    db = app.state.database
+    prepared = []
+    prepare = app.state.pricing.prepare_report_events
+
+    def track(events, mode):
+        prepared.extend(e["event_id"] for e in events)
+        return prepare(events, mode)
+
+    monkeypatch.setattr(app.state.pricing, "prepare_report_events", track)
+    for mode in ("current", "snapshot"):
+        params = {"price_mode": mode, "start": "2025-10-02", "end": "2025-10-02"}
+        assert client.get("/api/summary", params=params).json()["total"]["calls"] == 24
+    assert client.get("/api/summary").json()["total"]["calls"] == 100
+    assert not prepared
+    with db.connect() as connection:
+        connection.execute("UPDATE usage_events SET input_tokens=400 WHERE event_id='22'")
+        connection.execute("INSERT INTO usage_event_exclusions VALUES ('66','dup',1,'2025-11-01')")
+    updated = client.get("/api/summary").json()
+    assert prepared == ["22"]
+    assert updated["total"]["calls"] == 99
+    assert updated["total"]["input_tokens"] == 10200
+    events, catalog = prepare(db.fetch_events(), "snapshot")
+    baseline = build_report(events, catalog, start=None, end=None)
+    for key in ("total", "models", "daily", "hourly"):
+        assert updated[key] == baseline[key]
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Asia/Kathmandu"])
+def test_hourly_summary_preserves_local_hours_and_exact_range(tmp_path, zone):
+    settings = Settings(codex_home=tmp_path, data_dir=tmp_path / "data", timezone=zone)
+    app = create_app(settings)
+    db, pricing = app.state.database, app.state.pricing
+    stamps = [datetime.fromisoformat("2025-11-02T04:00:00+00:00") + timedelta(minutes=5 * i)
+              for i in range(60)]
+    rows = []
+    for i, stamp in enumerate(stamps):
+        rows.append(event(str(i), stamp.isoformat(),
+                          model="gpt-5.6-sol" if i % 2 else "gpt-5.5",
+                          estimated_work_seconds=(i + 1) / 10))
+        rows[-1]["local_date"] = stamp.astimezone(ZoneInfo(zone)).date().isoformat()
+    store_events(db, rows)
+    client = TestClient(app)
+    for lo, hi in [(1, 56), (3, 7), (0, 59), (2, 48)]:
+        left, right = stamps[lo], stamps[hi]
+        start, end = [stamp.astimezone(ZoneInfo(zone)) for stamp in (left, right)]
+        params = {"start": start.date().isoformat(), "end": end.date().isoformat(),
+                  "start_time": start.strftime("%H:%M"), "end_time": end.strftime("%H:%M"),
+                  "start_at": left.isoformat(), "end_at": right.isoformat()}
+        actual = client.get("/api/summary", params=params).json()
+        assert client.get("/api/summary", params=params).json() == actual
+        events, catalog = pricing.prepare_report_events(
+            db.fetch_events(start_at=left.isoformat(), end_before=right.isoformat()), "snapshot",
+        )
+        baseline = build_report(events, catalog, start=None, end=None, timezone=zone)
+        for key in ("total", "daily", "hourly", "models"):
+            assert actual[key] == baseline[key]
 
 
 def test_snapshot_survives_price_changes_reparse_and_restart(tmp_path, published_fast_rates):
@@ -164,6 +310,40 @@ def test_session_request_pagination_and_isolation(tmp_path):
     assert not {row["key"] for row in first["requests"]} & {row["key"] for row in next_page["requests"]}
     assert client.get("/api/sessions/detail", params={"session": "missing"}).status_code == 404
     assert client.get("/api/sessions/detail", params={"session": "one", "offset": -1}).status_code == 400
+
+
+def test_session_details_only_prepare_matching_tree_and_page(tmp_path, monkeypatch):
+    app = create_app(Settings(codex_home=tmp_path, data_dir=tmp_path / "data"))
+    store_events(app.state.database, [
+        event("first"), event("second", session="child"), event("third", session="third"),
+        event("legacy", session=None),
+    ])
+    app.state.database.save_session_metadata({"child": {"parent_session_id": "one"}})
+    prepared = []
+    calculated = []
+    prepare = app.state.pricing.prepare_report_events
+    calculate = PriceCatalog.calculate
+
+    def count_price(self, **kwargs):
+        calculated.append(kwargs["model"])
+        return calculate(self, **kwargs)
+
+    def track(events, mode):
+        prepared.append([e["event_id"] for e in events])
+        return prepare(events, mode)
+
+    monkeypatch.setattr(app.state.pricing, "prepare_report_events", track)
+    monkeypatch.setattr(PriceCatalog, "calculate", count_price)
+    client = TestClient(app)
+    params = {"session": "one", "scope": "tree", "limit": 1, "sort_direction": "ascending"}
+    report = client.get("/api/sessions/detail", params=params).json()
+    assert prepared == [["first", "second"]]
+    assert len(calculated) == 2
+    assert report["requests"][0]["key"] == "second"  # Timestamp ties are newest first.
+    legacy = client.get("/api/sessions/detail", params={"session": "file:fixture.jsonl"}).json()
+    assert prepared[-1] == ["legacy"]
+    assert legacy["session"]["key"] == "file:fixture.jsonl"
+    assert legacy["request_count"] == 1
 
 
 def test_session_groups_follow_explicit_multilevel_ancestry_without_double_counting():

@@ -853,13 +853,14 @@ class SessionScanner:
             )
             classified_at = perf_counter()
 
-            if log_paths is None:
+            full_reconciliation = log_paths is None and not incremental_tiers
+            if full_reconciliation:
                 self.database.capture_price_snapshots()
             else:
                 self.database.capture_price_snapshots(pending_only=True)
             snapshots_finished_at = perf_counter()
             metadata_changed = (
-                self._scan_titles() if log_paths is None else self._scan_titles(skip_unchanged=True)
+                self._scan_titles() if full_reconciliation else self._scan_titles(skip_unchanged=True)
             )
             titles_finished_at = perf_counter()
 

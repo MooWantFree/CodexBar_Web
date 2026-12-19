@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .codex_speed import SPEED_CACHE_KEY
+from .credit_rates import CREDIT_CACHE_KEY
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -211,12 +214,88 @@ CREATE INDEX IF NOT EXISTS idx_quota_value_observation_time
 ON quota_value_observations(account_key, fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quota_value_observation_cycle
 ON quota_value_observations(cycle_id, price_mode, fetched_at DESC, id DESC);
+
+-- In-memory reports and persisted hourly summaries share the same
+-- transactional change counters. Legacy hours are seeded on upgrade.
+CREATE TABLE IF NOT EXISTS quota_usage_hours (
+    hour TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS summary_hours (
+    price_mode TEXT NOT NULL,
+    hour TEXT NOT NULL,
+    usage_version INTEGER NOT NULL,
+    pricing_key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(price_mode, hour)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS quota_usage_insert AFTER INSERT ON usage_events BEGIN
+    INSERT INTO quota_usage_hours VALUES (substr(NEW.timestamp_utc,1,13), 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+CREATE TRIGGER IF NOT EXISTS quota_usage_delete AFTER DELETE ON usage_events BEGIN
+    INSERT INTO quota_usage_hours VALUES (substr(OLD.timestamp_utc,1,13), 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+CREATE TRIGGER IF NOT EXISTS quota_usage_update AFTER UPDATE ON usage_events
+WHEN (OLD.timestamp_utc, OLD.model, OLD.pricing_model, OLD.service_tier, OLD.input_tokens,
+      OLD.cached_input_tokens, OLD.cache_write_input_tokens, OLD.output_tokens,
+      OLD.reasoning_output_tokens, OLD.estimated_work_seconds) IS NOT
+     (NEW.timestamp_utc, NEW.model, NEW.pricing_model, NEW.service_tier, NEW.input_tokens,
+      NEW.cached_input_tokens, NEW.cache_write_input_tokens, NEW.output_tokens,
+      NEW.reasoning_output_tokens, NEW.estimated_work_seconds)
+BEGIN
+    INSERT INTO quota_usage_hours VALUES (substr(OLD.timestamp_utc,1,13), 1),
+                                        (substr(NEW.timestamp_utc,1,13), 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+CREATE TRIGGER IF NOT EXISTS usage_report_identity_update
+AFTER UPDATE OF local_date, event_id ON usage_events
+WHEN OLD.local_date IS NOT NEW.local_date OR OLD.event_id IS NOT NEW.event_id BEGIN
+    INSERT INTO quota_usage_hours VALUES (substr(OLD.timestamp_utc,1,13), 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+-- Exclusions can precede the referenced event. The empty key invalidates
+-- all hours without requiring a lookup or assuming the event still exists.
+CREATE TRIGGER IF NOT EXISTS quota_exclusion_insert AFTER INSERT ON usage_event_exclusions BEGIN
+    INSERT INTO quota_usage_hours VALUES ('', 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+CREATE TRIGGER IF NOT EXISTS quota_exclusion_update AFTER UPDATE ON usage_event_exclusions
+WHEN OLD.active IS NOT NEW.active OR OLD.event_id IS NOT NEW.event_id BEGIN
+    INSERT INTO quota_usage_hours VALUES ('', 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+CREATE TRIGGER IF NOT EXISTS quota_exclusion_delete AFTER DELETE ON usage_event_exclusions BEGIN
+    INSERT INTO quota_usage_hours VALUES ('', 1)
+    ON CONFLICT(hour) DO UPDATE SET version=version+1;
+END;
+-- Persisted summaries only need the hours containing a changed event.
+-- An exclusion without a matching event is covered by its eventual insert.
+CREATE TRIGGER IF NOT EXISTS summary_exclusion_insert AFTER INSERT ON usage_event_exclusions BEGIN
+    UPDATE quota_usage_hours SET version=version+1 WHERE hour=(
+        SELECT substr(timestamp_utc,1,13) FROM usage_events WHERE event_id=NEW.event_id
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS summary_exclusion_update AFTER UPDATE ON usage_event_exclusions
+WHEN OLD.active IS NOT NEW.active OR OLD.event_id IS NOT NEW.event_id BEGIN
+    UPDATE quota_usage_hours SET version=version+1 WHERE hour IN (
+        SELECT substr(timestamp_utc,1,13) FROM usage_events WHERE event_id IN (OLD.event_id, NEW.event_id)
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS summary_exclusion_delete AFTER DELETE ON usage_event_exclusions BEGIN
+    UPDATE quota_usage_hours SET version=version+1 WHERE hour=(
+        SELECT substr(timestamp_utc,1,13) FROM usage_events WHERE event_id=OLD.event_id
+    );
+END;
 """
 
 
 class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._tiers: tuple[str, int, dict[str, int]] | None = None
+        self._coverage: tuple[int, dict[str, Any]] | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
             connection.executescript(SCHEMA)
@@ -226,6 +305,15 @@ class Database:
             self._migrate_trace_coverage(connection)
             self._migrate_priority_turn_ids(connection)
             self._seed_price_snapshot_queue(connection)
+            # Older installations only recorded hours touched since the last
+            # upgrade. Seed missing hours once using the narrow timestamp index.
+            if connection.execute(
+                "INSERT OR IGNORE INTO metadata VALUES ('summary_hours_seeded', '1')"
+            ).rowcount:
+                connection.execute("""
+                    INSERT OR IGNORE INTO quota_usage_hours(hour, version)
+                    SELECT DISTINCT substr(timestamp_utc, 1, 13), 0 FROM usage_events
+                """)
 
     @staticmethod
     def _seed_price_snapshot_queue(connection: sqlite3.Connection) -> None:
@@ -495,13 +583,23 @@ class Database:
         filename = Path(source_file).name
         if session_id.casefold() not in filename.casefold():
             return
+        # Walk distinct paths via idx_usage_source_file, skipping all calls
+        # from the same file. Keep Path.name as the exact platform-specific test.
         rows = connection.execute(
             """
-            SELECT source_file FROM usage_events WHERE source_file != ?
+            WITH RECURSIVE files(path) AS (
+                SELECT MIN(source_file) FROM usage_events
+                UNION ALL
+                SELECT (SELECT MIN(source_file) FROM usage_events WHERE source_file > files.path)
+                FROM files WHERE path IS NOT NULL
+            )
+            SELECT path AS source_file FROM files
+            WHERE path != :source AND instr(path, :filename)
             UNION
-            SELECT source_file FROM file_state WHERE source_file != ?
+            SELECT source_file FROM file_state
+            WHERE source_file != :source AND instr(source_file, :filename)
             """,
-            (source_file, source_file),
+            {"source": source_file, "filename": filename},
         ).fetchall()
         aliases = [
             str(row["source_file"])
@@ -1084,16 +1182,46 @@ class Database:
                 WHERE metadata.value IS NOT excluded.value""",
                 (source_path,),
             )
-            rows = connection.execute(
-                """
-                SELECT service_tier, COUNT(*) AS count
-                FROM reportable_usage_events
-                GROUP BY service_tier
-                """
-            ).fetchall()
-        counts = {"standard": 0, "priority": 0, "unknown": 0}
-        counts.update({str(row["service_tier"]): int(row["count"]) for row in rows})
+            tiers, counts = self._tier_counts(connection)
+        # Only publish counts after the classification transaction commits.
+        self._tiers = tiers
         return counts
+
+    def _tier_counts(
+        self, connection: sqlite3.Connection,
+    ) -> tuple[tuple[str, int, dict[str, int]], dict[str, int]]:
+        hour = datetime.now(UTC).isoformat()[:13]
+        version = connection.execute(
+            "SELECT COALESCE(SUM(version), 0) FROM quota_usage_hours WHERE hour < ?", (hour,)
+        ).fetchone()[0]
+        cached = self._tiers
+        if not cached or cached[:2] != (hour, version):
+            earlier = {"standard": 0, "priority": 0, "unknown": 0}
+            earlier.update(connection.execute(
+                "SELECT service_tier, COUNT(*) FROM reportable_usage_events "
+                "WHERE timestamp_utc < ? GROUP BY service_tier", (hour,)
+            ))
+            cached = hour, version, earlier
+        counts = cached[2].copy()
+        # GROUP BY service_tier here would scan the entire tier index to avoid
+        # sorting. Read just the current hour through idx_usage_timestamp.
+        for (tier,) in connection.execute(
+            "SELECT service_tier FROM reportable_usage_events WHERE timestamp_utc >= ?", (hour,)
+        ):
+            counts[tier] = counts.get(tier, 0) + 1
+        return cached, counts
+
+    def report_versions(self, hour: str) -> tuple[int | None, tuple]:
+        """Version the current UTC hour separately from earlier usage and rates."""
+        with self.history_reader() as connection:
+            current, *earlier = connection.execute("""
+                SELECT (SELECT version FROM quota_usage_hours WHERE hour = ?),
+                       (SELECT SUM(version) FROM quota_usage_hours WHERE hour < ?),
+                       (SELECT MAX(id) FROM price_revisions),
+                       (SELECT value FROM metadata WHERE key=?),
+                       (SELECT value FROM metadata WHERE key=?)
+            """, (hour, hour, SPEED_CACHE_KEY, CREDIT_CACHE_KEY)).fetchone()
+        return current, (hour, *earlier)
 
     def fetch_events(
         self,
@@ -1101,6 +1229,7 @@ class Database:
         end: str | None = None,
         project_key: str | None = None,
         *, start_at: str | None = None, end_before: str | None = None,
+        session_ids: set[str] | None = None, report_only: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = [
             ("NOT EXISTS (SELECT 1 FROM usage_event_exclusions x "
@@ -1124,9 +1253,32 @@ class Database:
         elif project_key:
             clauses.append("project_key = ?")
             values.append(project_key)
+        if session_ids is not None:
+            # Keep the session_id index usable, even for a tree larger than
+            # SQLite's parameter limit. Legacy logs fall back to file:<path>.
+            matches = "session_id IN (SELECT value FROM json_each(?))"
+            values.append(json.dumps(sorted(session_ids)))
+            files = [key[5:] for key in session_ids if key.startswith("file:")]
+            if files:
+                matches += """ OR ((session_id IS NULL OR session_id = '') AND
+                    COALESCE(NULLIF(source_file, ''), usage_events.event_id)
+                        IN (SELECT value FROM json_each(?)))"""
+                values.append(json.dumps(files))
+            clauses.append(f"({matches})")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"SELECT * FROM usage_events {where} ORDER BY timestamp_utc"
-        with self.connect() as connection:
+        fields, source = "*", "usage_events"
+        if report_only:
+            # Read immutable snapshots in the same traversal as the calls.
+            # A new call can still be awaiting capture, so keep unmatched rows.
+            source += " LEFT JOIN event_price_snapshots AS s USING(event_id)"
+            fields = """event_id, session_id, is_subagent, is_sidechat,
+                CASE WHEN session_id IS NULL OR session_id = '' THEN source_file END AS source_file,
+                timestamp_utc, local_date, model, pricing_model, service_tier, input_tokens,
+                cached_input_tokens, cache_write_input_tokens, output_tokens, reasoning_output_tokens,
+                estimated_work_seconds, project_key, project_path,
+                s.revision_id, s.captured_at, s.inferred"""
+        query = f"SELECT {fields} FROM {source} {where} ORDER BY timestamp_utc, usage_events.rowid"
+        with self.history_reader() as connection:
             cursor = connection.cursor()
             cursor.row_factory = None
             cursor.execute(query, values)
@@ -1199,10 +1351,12 @@ class Database:
             )
             connection.execute("DELETE FROM price_snapshot_pending")
 
-    def price_snapshot_data(self, event_ids: list[str]) -> tuple[dict, dict]:
+    def price_snapshot_data(
+        self, event_ids: list[str], *, revision_ids: set[int] | None = None,
+    ) -> tuple[dict, dict]:
         # Query the bounded selection in chunks to stay below SQLite's variable limit.
         snapshots, revisions = {}, {}
-        with self.connect() as connection:
+        with self.history_reader() as connection:
             for offset in range(0, len(event_ids), 500):
                 chunk = event_ids[offset:offset + 500]
                 marks = ",".join("?" for _ in chunk)
@@ -1210,7 +1364,9 @@ class Database:
                     f"SELECT * FROM event_price_snapshots WHERE event_id IN ({marks})", chunk,
                 ):
                     snapshots[row["event_id"]] = dict(row)
-            for revision in {row["revision_id"] for row in snapshots.values()}:
+            needed = {row["revision_id"] for row in snapshots.values()}
+            needed.update(revision_ids or ())
+            for revision in needed:
                 row = connection.execute(
                     "SELECT * FROM price_revisions WHERE id = ?", (revision,),
                 ).fetchone()
@@ -1293,24 +1449,32 @@ class Database:
 
     def date_bounds(self) -> tuple[str | None, str | None]:
         with self.connect() as connection:
+            # Separate index walks can stop at the first visible row on either
+            # end. Combining MIN and MAX scans every event and its exclusion.
             row = connection.execute(
-                "SELECT MIN(local_date) AS min_date, MAX(local_date) AS max_date "
-                "FROM reportable_usage_events"
+                """SELECT
+                    (SELECT local_date FROM reportable_usage_events ORDER BY local_date LIMIT 1),
+                    (SELECT local_date FROM reportable_usage_events ORDER BY local_date DESC LIMIT 1)
+                """
             ).fetchone()
-        return row["min_date"], row["max_date"]
+        return row[0], row[1]
 
     def distinct_models(self) -> list[str]:
-        with self.connect() as connection:
+        # Seek past the previous model in idx_usage_report_model. DISTINCT
+        # walks every call even when there are only a handful of models.
+        with self.history_reader() as connection:
             rows = connection.execute(
                 """
-                SELECT candidate.model
-                FROM (
-                    SELECT DISTINCT COALESCE(pricing_model, model) AS model
-                    FROM usage_events
-                    WHERE COALESCE(pricing_model, model) IS NOT NULL
-                      AND COALESCE(pricing_model, model) != ''
-                ) AS candidate
-                WHERE EXISTS (
+                WITH RECURSIVE candidate(model) AS (
+                    SELECT MIN(COALESCE(pricing_model, model))
+                    FROM usage_events WHERE COALESCE(pricing_model, model) > ''
+                    UNION ALL
+                    SELECT (SELECT MIN(COALESCE(pricing_model, model)) FROM usage_events
+                            WHERE COALESCE(pricing_model, model) > candidate.model)
+                    FROM candidate WHERE model IS NOT NULL
+                )
+                SELECT model FROM candidate
+                WHERE model IS NOT NULL AND EXISTS (
                     SELECT 1 FROM reportable_usage_events AS event
                     WHERE COALESCE(event.pricing_model, event.model) = candidate.model
                 )
@@ -1427,22 +1591,28 @@ class Database:
         }
 
     def storage_stats(self) -> dict[str, Any]:
-        with self.connect() as connection:
+        with self.history_reader() as connection:
+            # Read invalidation markers and aggregates from one SQLite snapshot.
+            connection.execute("BEGIN")
             files = connection.execute(
                 "SELECT COUNT(*) AS files, COALESCE(SUM(parse_errors), 0) AS parse_errors "
                 "FROM file_state"
             ).fetchone()
-            tier_rows = connection.execute(
-                "SELECT service_tier, COUNT(*) FROM reportable_usage_events GROUP BY service_tier"
-            ).fetchall()
-            coverage_stats = self._trace_coverage_stats(connection)
+            tiers, counts = self._tier_counts(connection)
+            self._tiers = tiers
+            # Trace imports only append intervals (INSERT OR IGNORE).
+            latest = connection.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM trace_coverage"
+            ).fetchone()[0]
+            coverage = self._coverage
+            if not coverage or coverage[0] != latest:
+                coverage = latest, self._trace_coverage_stats(connection)
+                self._coverage = coverage
         result = {
-            "events": sum(int(row[1]) for row in tier_rows),
+            "events": sum(counts.values()),
             "files": int(files["files"]),
             "parse_errors": int(files["parse_errors"]),
         }
-        result.update({f"{row[0]}_events": int(row[1]) for row in tier_rows})
-        for tier in ("standard", "priority", "unknown"):
-            result.setdefault(f"{tier}_events", 0)
-        result.update(coverage_stats)
+        result.update({f"{tier}_events": count for tier, count in counts.items()})
+        result.update(coverage[1])
         return result

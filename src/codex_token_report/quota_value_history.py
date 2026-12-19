@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import timedelta
+from threading import Lock
 
 from .db import Database
 from .pricing_store import PricingStore
@@ -12,12 +15,61 @@ from .quota_history import BOUNDARY_TOLERANCE
 from .quota_value import _number, _recorded_start, _utc_time, build_quota_value_report
 
 
+@dataclass
+class _CachedValue:
+    reading: dict
+    prefix_key: tuple
+    prefixes: dict
+    hour_version: int | None
+    report: dict
+
+
 class QuotaValueHistory:
     def __init__(self, database: Database, pricing: PricingStore, timezone: str):
         self.database = database
         self.pricing = pricing
         self.timezone = timezone
         self.credits = QuotaCredits(database)
+        self._report_lock = Lock()
+        self._reports: dict[str, _CachedValue] = {}
+
+    def _versions(self, hour: str, scope: str | None):
+        current, earlier = self.database.report_versions(hour)
+        return current, (scope, *earlier)
+
+    def live_report(self, quota: dict, price_mode: str) -> dict:
+        """Reuse the calculation made while saving this exact live reading."""
+        self._mode(price_mode)
+        fetched = _utc_time(quota.get("fetched_at"))
+        if fetched is None:
+            return build_quota_value_report(
+                quota, self.database, self.pricing, price_mode=price_mode, timezone=self.timezone,
+            )
+        with self._report_lock:
+            # Read before computing: a scan or price update racing the calculation
+            # must invalidate it on the next request, never bless a stale result.
+            hour, scope = fetched.isoformat()[:13], quota.get("reset_history_scope")
+            current, key = self._versions(hour, scope)
+            previous = self._reports.get(price_mode)
+            prefixes = {}
+            if previous and previous.prefix_key == key:
+                if previous.reading is quota and previous.hour_version == current:
+                    return deepcopy(previous.report)
+                prefixes = previous.prefixes.copy()
+            reused = bool(prefixes)
+            report = build_quota_value_report(
+                quota, self.database, self.pricing, price_mode=price_mode, timezone=self.timezone,
+                completed_hours=prefixes,
+            )
+            if reused and self._versions(hour, scope)[1] != key:
+                # A rate update or late import overlapped the tail calculation.
+                # Reprice the whole window with one consistent catalog.
+                return build_quota_value_report(
+                    quota, self.database, self.pricing, price_mode=price_mode, timezone=self.timezone,
+                )
+            # Credit enrichment and history labels mutate the response.
+            self._reports[price_mode] = _CachedValue(quota, key, prefixes, current, deepcopy(report))
+            return report
 
     @staticmethod
     def _key(account_key: str) -> str | None:
@@ -67,9 +119,7 @@ class QuotaValueHistory:
             last_scan = None
         # Pricing capture writes to the database, so calculate outside our write
         # transaction. Persist both modes together and check again for races.
-        reports = [build_quota_value_report(
-            quota, self.database, self.pricing, price_mode=mode, timezone=self.timezone,
-        ) for mode in ("snapshot", "current")]
+        reports = [self.live_report(quota, mode) for mode in ("snapshot", "current")]
         plan = self._plan(quota)
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

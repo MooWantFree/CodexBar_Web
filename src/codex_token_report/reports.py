@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .credit_rates import BUNDLED_RATES, credit_basis
 from .pricing import PriceCatalog, PriceResult
 
 
@@ -54,9 +56,9 @@ def _empty_bucket(key: str) -> dict[str, Any]:
 
 def _add_event(
     primary_bucket: dict[str, Any], event: dict[str, Any], catalog: PriceCatalog,
-    *, fast_standard_fallback: bool = True, result: PriceResult | None = None,
+    *, fast_standard_fallback: bool = True, prices: dict[str, PriceResult] | None = None,
     additional_buckets: tuple[dict[str, Any], ...] = (),
-) -> PriceResult:
+) -> None:
     input_tokens = int(event["input_tokens"])
     cached = int(event["cached_input_tokens"])
     cache_write = int(event["cache_write_input_tokens"])
@@ -64,6 +66,7 @@ def _add_event(
     service_tier = str(event.get("service_tier") or "unknown")
     event_catalog = event.get("_price_catalog", catalog)
     pricing_model = event.get("pricing_model") or event.get("model")
+    result = prices.get(event["event_id"]) if prices is not None else None
     if result is None:
         result = event_catalog.calculate(
             model=pricing_model,
@@ -74,6 +77,8 @@ def _add_event(
             service_tier=service_tier,
             timestamp_utc=event.get("timestamp_utc"),
         )
+        if prices is not None:
+            prices[event["event_id"]] = result
     service_tier = result.service_tier
     inferred = int(event.get("price_snapshot", {}).get("inferred", False))
     uncached = max(0, input_tokens - cached - cache_write)
@@ -150,7 +155,6 @@ def _add_event(
             bucket["credit_priced_calls"] += 1
             bucket["credits_known"] += result.codex_credits
             bucket["standard_credits_known"] += standard_credits
-    return result
 
 
 def _serialize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
@@ -182,6 +186,103 @@ def _serialize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+class QuotaTotals:
+    """Continue in event order from unrounded totals for completed hours."""
+
+    def __init__(self, events: list[dict], catalog: PriceCatalog, prior: QuotaTotals | None = None):
+        self.bucket = prior.bucket.copy() if prior else _empty_bucket("total")
+        for event in events:
+            _add_event(self.bucket, event, catalog, fast_standard_fallback=False)
+        self.basis = credit_basis(
+            events, catalog.credit_rates or BUNDLED_RATES, prior=prior.basis if prior else None,
+        )
+
+    def total(self) -> dict:
+        return _serialize_bucket(self.bucket)
+
+
+@dataclass
+class ReportBuckets:
+    """Unrounded totals, in event order, up to an exclusive UTC boundary."""
+
+    total: dict = field(default_factory=lambda: _empty_bucket("total"))
+    daily: dict = field(default_factory=dict)
+    models: dict = field(default_factory=dict)
+    daily_models: dict = field(default_factory=dict)
+    hourly: dict = field(default_factory=dict)
+    hourly_models: dict = field(default_factory=dict)
+
+    def copy(self) -> ReportBuckets:
+        # Each bucket contains only immutable scalars (including Decimal).
+        def buckets(group):
+            return {key: bucket.copy() for key, bucket in group.items()}
+
+        return ReportBuckets(
+            self.total.copy(), buckets(self.daily), buckets(self.models),
+            {key: buckets(group) for key, group in self.daily_models.items()},
+            buckets(self.hourly),
+            {key: buckets(group) for key, group in self.hourly_models.items()},
+        )
+
+
+def _report_targets(
+    report: ReportBuckets, date_key: str, model: str | None, hour_key: str | None,
+    catalog: PriceCatalog,
+) -> tuple[dict, ...]:
+    daily, models, daily_models = report.daily, report.models, report.daily_models
+    hourly, hourly_models = report.hourly, report.hourly_models
+
+    model_key = model or "unknown"
+    if date_key not in daily:
+        daily[date_key] = _empty_bucket(date_key)
+        daily_models[date_key] = {}
+    if model_key not in models:
+        models[model_key] = _empty_bucket(model_key)
+        models[model_key]["display_name"] = catalog.display_name(model)
+    if model_key not in daily_models[date_key]:
+        daily_models[date_key][model_key] = _empty_bucket(model_key)
+        daily_models[date_key][model_key]["model"] = model_key
+        daily_models[date_key][model_key]["display_name"] = catalog.display_name(model)
+    buckets = (daily[date_key], models[model_key], daily_models[date_key][model_key])
+    if hour_key:
+        if hour_key not in hourly:
+            hourly[hour_key] = _empty_bucket(hour_key)
+            hourly_models[hour_key] = {}
+            hourly[hour_key]["label"] = datetime.fromisoformat(hour_key).strftime("%m-%d %H:00")
+        if model_key not in hourly_models[hour_key]:
+            hourly_models[hour_key][model_key] = _empty_bucket(model_key)
+            hourly_models[hour_key][model_key]["model"] = model_key
+            hourly_models[hour_key][model_key]["display_name"] = catalog.display_name(model)
+        buckets += (hourly[hour_key], hourly_models[hour_key][model_key])
+    return buckets
+
+
+def _local_hour(timestamp: str, zone: ZoneInfo) -> str:
+    # Include UTC offset to keep the two repeated DST hours distinct.
+    stamp = datetime.fromisoformat(timestamp).astimezone(zone)
+    return stamp.replace(minute=0, second=0, microsecond=0).isoformat()
+
+
+def accumulate_report(
+    report: ReportBuckets,
+    events: list[dict[str, Any]],
+    catalog: PriceCatalog,
+    *,
+    timezone: str = "Asia/Taipei",
+    fast_standard_fallback: bool = True,
+    prices: dict[str, PriceResult] | None = None,
+) -> None:
+    zone = ZoneInfo(timezone)
+    for event in events:
+        stamp = event.get("timestamp_utc")
+        buckets = _report_targets(
+            report, str(event["local_date"]), _report_model(event),
+            _local_hour(stamp, zone) if stamp else None, catalog,
+        )
+        _add_event(report.total, event, catalog, fast_standard_fallback=fast_standard_fallback,
+                   additional_buckets=buckets, prices=prices)
+
+
 def build_report(
     events: list[dict[str, Any]],
     catalog: PriceCatalog,
@@ -190,43 +291,17 @@ def build_report(
     end: str | None,
     timezone: str = "Asia/Taipei",
     fast_standard_fallback: bool = True,
+    prices: dict[str, PriceResult] | None = None,
+    completed: ReportBuckets | None = None,
 ) -> dict[str, Any]:
-    total = _empty_bucket("total")
-    daily: dict[str, dict[str, Any]] = defaultdict(dict)
-    models: dict[str, dict[str, Any]] = defaultdict(dict)
-    daily_models: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    hourly: dict[str, dict] = {}
-    hourly_models: dict[str, dict] = defaultdict(dict)
-
-    for event in events:
-        date_key = str(event["local_date"])
-        model = _report_model(event)
-        model_key = model or "unknown"
-        if not daily[date_key]:
-            daily[date_key] = _empty_bucket(date_key)
-        if not models[model_key]:
-            models[model_key] = _empty_bucket(model_key)
-            models[model_key]["display_name"] = catalog.display_name(model)
-        if model_key not in daily_models[date_key]:
-            daily_models[date_key][model_key] = _empty_bucket(model_key)
-            daily_models[date_key][model_key]["model"] = model_key
-            daily_models[date_key][model_key]["display_name"] = catalog.display_name(model)
-        buckets = (daily[date_key], models[model_key], daily_models[date_key][model_key])
-        if event.get("timestamp_utc"):
-            stamp = datetime.fromisoformat(event["timestamp_utc"]).astimezone(ZoneInfo(timezone))
-            # Include UTC offset to keep the two repeated DST hours distinct.
-            hour_key = stamp.replace(minute=0, second=0, microsecond=0).isoformat()
-            if hour_key not in hourly:
-                hourly[hour_key] = _empty_bucket(hour_key)
-                hourly[hour_key]["label"] = stamp.strftime("%m-%d %H:00")
-            if model_key not in hourly_models[hour_key]:
-                hourly_models[hour_key][model_key] = _empty_bucket(model_key)
-                hourly_models[hour_key][model_key]["model"] = model_key
-                hourly_models[hour_key][model_key]["display_name"] = catalog.display_name(model)
-            buckets += (hourly[hour_key], hourly_models[hour_key][model_key])
-        _add_event(total, event, catalog, fast_standard_fallback=fast_standard_fallback,
-                   additional_buckets=buckets)
-
+    report = completed or ReportBuckets()
+    if events:
+        if completed:
+            report = completed.copy()
+        accumulate_report(report, events, catalog, timezone=timezone,
+                          fast_standard_fallback=fast_standard_fallback, prices=prices)
+    daily, models, daily_models = report.daily, report.models, report.daily_models
+    hourly, hourly_models = report.hourly, report.hourly_models
     daily_rows = []
     for key in sorted(daily):
         row = _serialize_bucket(daily[key])
@@ -243,7 +318,7 @@ def build_report(
 
     return {
         "range": {"start": start, "end": end},
-        "total": _serialize_bucket(total),
+        "total": _serialize_bucket(report.total),
         "daily": daily_rows,
         "hourly": [
             {**_serialize_bucket(hourly[key]), "models": [
@@ -294,8 +369,8 @@ def build_projects_report(
                     "display_name": catalog.display_name(model),
                 }
             )
-        result = _add_event(projects[project_key], event, catalog)
-        _add_event(project_models[project_key][model_key], event, catalog, result=result)
+        _add_event(projects[project_key], event, catalog,
+                   additional_buckets=(project_models[project_key][model_key],))
 
     rows: list[dict[str, Any]] = []
     for project_key, bucket in projects.items():
@@ -364,21 +439,22 @@ def _session_bucket(key: str, titles: dict, metadata: dict) -> dict:
 
 
 def _add_session_event(
-    bucket: dict, event: dict, catalog: PriceCatalog, *, result: PriceResult | None = None,
-) -> PriceResult:
-    result = _add_event(bucket, event, catalog, result=result)
+    member: dict, group: dict, event: dict, catalog: PriceCatalog,
+    prices: dict[str, PriceResult] | None,
+) -> None:
+    _add_event(member, event, catalog, additional_buckets=(group,), prices=prices)
     project_key, project_name, project_path = _project_fields(event)
     model = _report_model(event)
     model_key = model or "unknown"
     model_name = catalog.display_name(model)
-    bucket["projects"].add(project_name)
-    bucket["models"].add(model_name)
-    bucket["project_entries"][project_key] = {
-        "key": project_key, "display_name": project_name, "path": project_path,
-    }
-    bucket["model_entries"][model_key] = {"key": model_key, "display_name": model_name}
-    bucket["last_activity"] = max(bucket["last_activity"], event["timestamp_utc"])
-    return result
+    for bucket in (member, group):
+        bucket["projects"].add(project_name)
+        bucket["models"].add(model_name)
+        bucket["project_entries"][project_key] = {
+            "key": project_key, "display_name": project_name, "path": project_path,
+        }
+        bucket["model_entries"][model_key] = {"key": model_key, "display_name": model_name}
+        bucket["last_activity"] = max(bucket["last_activity"], event["timestamp_utc"])
 
 
 def _serialize_session(bucket: dict) -> dict:
@@ -410,10 +486,12 @@ def _session_lineage(key: str, metadata: dict) -> tuple[str, list[str], bool]:
 
 def build_sessions_report(
     events: list[dict], catalog: PriceCatalog, titles: dict, metadata: dict | None = None,
+    *, prices: dict[str, PriceResult] | None = None,
 ) -> list[dict]:
     metadata = metadata or {}
     own = {}
-    unique_events = []
+    sessions = {}
+    lineages = {}
     seen = set()
     for event in events:
         event_id = event["event_id"]
@@ -423,28 +501,19 @@ def build_sessions_report(
         key = session_key(event)
         if key not in own:
             own[key] = _session_bucket(key, titles, metadata)
-        result = _add_session_event(own[key], event, catalog)
-        unique_events.append((event, result))
+            root, path, cycle = _session_lineage(key, metadata)
+            if root not in sessions:
+                sessions[root] = _session_bucket(root, titles, metadata)
+                sessions[root].update({"member_depths": {}, "lineage_cycle": False})
+            group = lineages[key] = sessions[root]
+            group["lineage_cycle"] |= cycle
+            for depth, member in enumerate(reversed(path)):
+                group["member_depths"][member] = depth
+        _add_session_event(own[key], lineages[key], event, catalog, prices)
         own[key]["is_sidechat"] |= bool(event.get("is_sidechat"))
         own[key]["is_subagent"] = not own[key]["is_sidechat"] and (
             own[key]["is_subagent"] or bool(event.get("is_subagent"))
         )
-
-    sessions = {}
-    lineages = {}
-    for key in own:
-        root, path, cycle = _session_lineage(key, metadata)
-        lineages[key] = root
-        if root not in sessions:
-            sessions[root] = _session_bucket(root, titles, metadata)
-            sessions[root].update({"member_depths": {}, "lineage_cycle": False})
-        group = sessions[root]
-        group["lineage_cycle"] |= cycle
-        for index, member in enumerate(path):
-            depth = len(path) - index - 1
-            group["member_depths"][member] = depth
-    for event, result in unique_events:
-        _add_session_event(sessions[lineages[session_key(event)]], event, catalog, result=result)
 
     rows = []
     for root, group in sessions.items():
@@ -487,11 +556,14 @@ def build_sessions_report(
     return rows
 
 
-def request_rows(events: list[dict], catalog: PriceCatalog) -> list[dict]:
+def request_rows(
+    events: list[dict], catalog: PriceCatalog, *, reverse: bool = True,
+    prices: dict[str, PriceResult] | None = None,
+) -> list[dict]:
     rows = []
-    for event in reversed(events):
+    for event in reversed(events) if reverse else events:
         bucket = _empty_bucket(event["event_id"])
-        _add_event(bucket, event, catalog)
+        _add_event(bucket, event, catalog, prices=prices)
         serialized = _serialize_bucket(bucket)
         model = _report_model(event)
         rows.append({**serialized, "timestamp": event["timestamp_utc"],

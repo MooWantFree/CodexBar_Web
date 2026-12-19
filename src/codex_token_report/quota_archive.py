@@ -120,7 +120,7 @@ class QuotaArchive:
             boundary = end - span if older > end - 2 * span else older
             return datetime.fromtimestamp(boundary, UTC).isoformat()
 
-        with self.database.connect() as connection:
+        with self.database.history_reader() as connection:
             def previous_read(boundary: float) -> float | None:
                 return connection.execute(
                     """SELECT MAX(fetched_at) FROM quota_account_reads

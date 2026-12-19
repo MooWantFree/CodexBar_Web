@@ -40,10 +40,12 @@ class PriceResult:
 
 class PriceCatalog:
     def __init__(
-        self, payload: dict[str, Any], *, subscription_fast_multipliers: dict[str, float] | None = None,
+        self, payload: dict[str, Any] | str, *, subscription_fast_multipliers: dict[str, float] | None = None,
         credit_rates: CreditRates | None = None,
     ) -> None:
-        payload = copy.deepcopy(payload)
+        # A decoded revision is already private. Avoid copying the full model
+        # catalog twice for every historical price revision in a long range.
+        payload = json.loads(payload) if isinstance(payload, str) else copy.deepcopy(payload)
         # Repair the former implicit 1x default when reading old snapshots. Preserve
         # explicit user overrides and the original Standard rates/date in the snapshot.
         saved_fast_version = payload.get("fast_pricing_version") or 0
@@ -82,7 +84,7 @@ class PriceCatalog:
     @classmethod
     def load_default(cls) -> PriceCatalog:
         resource = files("codex_token_report").joinpath("data/pricing.json")
-        return cls(json.loads(resource.read_text(encoding="utf-8")))
+        return cls(resource.read_text(encoding="utf-8"))
 
     def display_name(self, model: str | None) -> str:
         if not model:

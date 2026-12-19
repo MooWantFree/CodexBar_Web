@@ -7,6 +7,7 @@ import pytest
 
 from codex_token_report.db import Database
 from codex_token_report.pricing_store import PricingStore
+from codex_token_report.quota_value import build_quota_value_report
 from codex_token_report.quota_value_history import QuotaValueHistory
 
 ALICE = "a" * 64
@@ -101,6 +102,89 @@ def test_same_cycle_keeps_all_reads_and_lists_latest_actual_values(store):
     assert detail["cycle"] == latest
     assert [row["used_percent"] for row in detail["observations"]] == [30, 25]
     assert [row["total"]["calls"] for row in detail["observations"]] == [2, 1]
+
+
+def test_live_report_reuses_sample_but_rechecks_usage_and_prices(store, monkeypatch):
+    database, pricing, history = store
+    reading = quota()
+    history.observe(ALICE, reading)
+    original = history.live_report(reading, "current")["windows"][0]
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("the same reading must not reprice unchanged usage")
+
+        patch.setattr(database, "fetch_events", unexpected)
+        database.set_metadata("last_scan", "{}")
+        history.live_report(reading, "current")["windows"][0]["total"]["calls"] = 0
+        assert history.live_report(reading, "current")["windows"][0] == original
+        assert history.live_report(reading, "snapshot")["windows"][0]["total"]["calls"] == 1
+    override(pricing, 100)
+    changed = history.live_report(reading, "current")["windows"][0]
+    assert changed["total"]["api_usd_known"] > original["total"]["api_usd_known"]
+    save(database, [event(), event("late", "2026-09-20T11:15:00+00:00")])
+    assert history.live_report(reading, "snapshot")["windows"][0]["total"]["calls"] == 2
+    assert history.records(ALICE)["cycles"][0]["total"]["calls"] == 1
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "current"])
+def test_new_reading_prices_only_current_hour_and_matches_full_window(store, mode, monkeypatch):
+    database, pricing, history = store
+    history.observe(ALICE, quota())
+    save(database, [event("boundary", FETCHED), event("tail", "2026-09-20T12:00:30+00:00")])
+    reading = quota("2026-09-20T12:01:00+00:00", used=30)
+    expected = build_quota_value_report(reading, database, pricing, price_mode=mode)
+    assert expected["windows"][0]["total"]["calls"] == 3
+    fetch = database.fetch_events
+    starts = []
+
+    def track(**kwargs):
+        starts.append(kwargs["start_at"])
+        return fetch(**kwargs)
+
+    monkeypatch.setattr(database, "fetch_events", track)
+    assert history.live_report(reading, mode) == expected
+    assert starts == [FETCHED]
+    save(database, [event("backfill", "2026-09-20T10:15:00+00:00")])
+    assert history.live_report(reading, mode)["windows"][0]["total"]["calls"] == 4
+    assert starts[-1] == "2026-09-20T10:00:00+00:00"
+
+
+def test_incremental_credits_match_fresh_analysis_after_corrections(store):
+    database, pricing, history = store
+    history.observe(ALICE, quota())
+    save(database, [event("two", "2026-09-20T12:00:30+00:00")])
+    history.observe(ALICE, quota("2026-09-20T12:01:00+00:00", used=30))
+    initial = history.credits.prepare(ALICE)
+    database.set_metadata("last_scan", "{}")
+    assert history.credits.prepare(ALICE) is initial
+
+    def compare():
+        fresh = QuotaValueHistory(database, pricing, "UTC").credits
+        expected = fresh.enrich(ALICE, history.records(ALICE))
+        actual = history.credits.enrich(ALICE, history.records(ALICE))
+        assert actual == expected
+        return actual["cycles"][0]["credit_estimate"]["public_credits"]
+
+    # New events in a previously indexed hour and a backdated reading.
+    save(database, [event("late", "2026-09-20T12:00:10+00:00")])
+    history.observe(ALICE, quota("2026-09-20T12:00:20+00:00", used=27))
+    amount = compare()
+    assert amount > 0
+    cycle_id, = initial.cycles
+    assert history.credits.analysis.cycles[cycle_id].readings[0] is initial.cycles[cycle_id].readings[0]
+    assert len(initial.usage.times) == 2
+    with database.connect() as connection:
+        connection.execute("UPDATE usage_events SET input_tokens=500 WHERE event_id='two'")
+    assert compare() > amount
+    with database.connect() as connection:
+        connection.execute("INSERT INTO usage_event_exclusions VALUES ('two', 'duplicate', 1, '')")
+    assert compare() == pytest.approx(amount / 2)
+    with database.connect() as connection:
+        connection.execute("UPDATE usage_event_exclusions SET active=0")
+    assert compare() > amount
+    with database.connect() as connection:
+        connection.execute("DELETE FROM usage_events WHERE event_id='late'")
+    compare()
 
 
 def test_reset_jitter_within_tolerance_stays_in_one_cycle(store):

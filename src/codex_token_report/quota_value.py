@@ -7,11 +7,10 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .credit_rates import BUNDLED_RATES, credit_basis
 from .db import Database
 from .pricing_store import PricingStore
 from .quota_history import BOUNDARY_TOLERANCE
-from .reports import build_report
+from .reports import QuotaTotals
 
 
 def _number(value: Any) -> float | None:
@@ -71,6 +70,7 @@ def build_quota_value_report(
     *,
     price_mode: str = "snapshot",
     timezone: str = "Asia/Taipei",
+    completed_hours: dict[datetime, QuotaTotals] | None = None,
 ) -> dict:
     """Value each current Codex window independently, up to its quota snapshot.
 
@@ -166,7 +166,10 @@ def build_quota_value_report(
 
     # Widen the SQL bounds to whole seconds, then compare parsed timestamps.
     # ISO strings with different fractional precision do not sort numerically.
-    first_start = min(start for _, start in eligible).replace(microsecond=0)
+    hour = fetched.replace(minute=0, second=0, microsecond=0)
+    prefixes = completed_hours if completed_hours is not None else {}
+    first_start = min(hour if start in prefixes else start for _, start in eligible)
+    first_start = first_start.replace(microsecond=0)
     try:
         end_bound = fetched.replace(microsecond=0) + timedelta(seconds=1)
     except OverflowError:
@@ -176,16 +179,18 @@ def build_quota_value_report(
     events, catalog = pricing.prepare_report_events(events, price_mode)
     stamped = [(event, _utc_time(event.get("timestamp_utc"))) for event in events]
     for row, start in eligible:
-        selected = [event for event, stamp in stamped if stamp is not None and start <= stamp < fetched]
-        if not selected and row["used_percent"] > 0:
+        if start < hour and start not in prefixes:
+            earlier = [e for e, stamp in stamped if stamp is not None and start <= stamp < hour]
+            prefixes[start] = QuotaTotals(earlier, catalog)
+        tail_start = max(start, hour)
+        tail = [e for e, stamp in stamped if stamp is not None and tail_start <= stamp < fetched]
+        totals = QuotaTotals(tail, catalog, prefixes.get(start))
+        total = totals.total()
+        if not total["calls"] and row["used_percent"] > 0:
             row.update(status="missing_usage", message="此周期没有本地调用记录，已消耗额度的金额未知。")
             continue
-        total = build_report(
-            selected, catalog, start=None, end=None, timezone=timezone,
-            fast_standard_fallback=False,
-        )["total"]
         row["total"] = total
-        row["credit_basis"] = credit_basis(selected, catalog.credit_rates or BUNDLED_RATES)
+        row["credit_basis"] = totals.basis
         if row["used_percent"] == 0:
             row.update(status="no_usage", message="已消耗为 0%，无法据此外推每 1% 或整窗价值。")
         else:

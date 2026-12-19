@@ -7,11 +7,11 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from itertools import pairwise
+from itertools import chain, pairwise
 from threading import Lock
 
 from .codex_speed import SPEED_CACHE_KEY
-from .credit_rates import BUNDLED_RATES, CREDIT_CACHE_KEY, CreditRates, credit_charge
+from .credit_rates import CREDIT_CACHE_KEY, CreditRates, credit_charge
 from .quota_credit_fit import SAMPLE_POINTS, Sample, fit_weights
 from .quota_history import BOUNDARY_TOLERANCE
 
@@ -29,6 +29,7 @@ class Cycle:
     scope: tuple
     start: float
     reset: float
+    earlier: Reading | None = None
     readings: list[Reading] = field(default_factory=list)
     baselines: list[Reading] = field(default_factory=list)
 
@@ -36,11 +37,29 @@ class Cycle:
 class UsageIndex:
     """Prefix sums make a month of historical snapshots a single pass over usage."""
 
-    def __init__(self, connection, first, last, rates: CreditRates):
+    def __init__(self, connection, first, last, rates: CreditRates, hours, previous=None):
         self.series = {}
         self.times = []
-        lo = datetime.fromtimestamp(first, UTC).replace(microsecond=0)
-        hi = datetime.fromtimestamp(last, UTC).replace(microsecond=0) + timedelta(seconds=1)
+        self.lo = lo = datetime.fromtimestamp(first, UTC).replace(microsecond=0)
+        self.hi = hi = datetime.fromtimestamp(last, UTC).replace(microsecond=0) + timedelta(seconds=1)
+        self.hours = hours
+        self.rates = rates
+        if previous and previous.lo == lo and previous.rates == rates:
+            # Scans may correct older calls. Copy the unchanged prefix so an
+            # in-flight response can keep using its original index.
+            changed = min((h for h in hours if hours[h] != previous.hours.get(h)), default=None)
+            if changed != "":  # An exclusion change can affect any hour.
+                lo = min(previous.hi, hi)
+                if changed:
+                    lo = max(self.lo, min(lo, datetime.fromisoformat(changed + ":00:00+00:00")))
+                cutoff = lo.timestamp()
+                self.times = previous.times[:bisect_left(previous.times, cutoff)]
+                for model, (times, sums) in previous.series.items():
+                    count = bisect_left(times, cutoff)
+                    if count:
+                        self.series[model] = times[:count], sums[:count + 1]
+                if lo >= hi:
+                    return
         for row in connection.execute("""
             SELECT timestamp_utc, COALESCE(NULLIF(pricing_model,''),model), service_tier,
                    input_tokens, cached_input_tokens, output_tokens FROM reportable_usage_events
@@ -102,10 +121,12 @@ def _samples(index, readings):
 
 
 class CreditAnalysis:
-    def __init__(self, connection, account, through=0., rates: CreditRates = BUNDLED_RATES):
+    def __init__(self, connection, account, through, rates, hours, observation_id, previous):
         self.cycles = {}
         self.fits = {}
         self.through = through
+        self.observation_id = observation_id
+        self.usage = None
         for row in connection.execute("""
             SELECT id, plan_type, slot, window_minutes, cycle_start_at, resets_at
             FROM quota_value_cycles WHERE account_key = ? AND limit_id = 'codex'
@@ -114,20 +135,31 @@ class CreditAnalysis:
             self.cycles[cid] = Cycle((plan, slot, minutes), start, reset)
         if not self.cycles:
             return
+        # Observations are immutable. Only decode new payloads when appending
+        # readings, but retain snapshot precedence for out-of-order imports.
+        after = previous.observation_id if previous else 0
+        if previous:
+            for cid, cycle in self.cycles.items():
+                if cid in previous.cycles:
+                    cycle.readings = previous.cycles[cid].readings.copy()
         for row in connection.execute("""
             SELECT o.cycle_id, o.fetched_at, json_extract(o.payload_json,'$.used_percent'),
                    json_extract(o.payload_json,'$.credit_basis'),
                    json_extract(o.payload_json,'$.cycle_start_at')
-            FROM quota_value_observations o JOIN quota_value_cycles c ON c.id = o.cycle_id
-            WHERE o.account_key = ? AND c.account_key = o.account_key AND c.limit_id = 'codex'
+            FROM quota_value_observations o NOT INDEXED JOIN quota_value_cycles c ON c.id = o.cycle_id
+            WHERE o.id > ? AND o.account_key = ? AND c.account_key = o.account_key AND c.limit_id = 'codex'
               AND (o.price_mode = 'snapshot' OR NOT EXISTS (
                   SELECT 1 FROM quota_value_observations s WHERE s.cycle_id=o.cycle_id
                   AND s.fetched_at=o.fetched_at AND s.price_mode='snapshot'
-              )) ORDER BY o.cycle_id, o.fetched_at
-        """, (account,)):
+              ))
+        """, (after, account)):
             cid, stamp, percent, basis, origin = row
+            readings = self.cycles[cid].readings
+            pos = bisect_left(readings, stamp, key=lambda r: r.time)
+            if pos < len(readings) and readings[pos].time == stamp:
+                readings.pop(pos)
             if percent is not None and 0 <= percent <= 100:
-                self.cycles[cid].readings.append(Reading(
+                readings.insert(pos, Reading(
                     stamp, percent, json.loads(basis) if basis else None, origin,
                 ))
         self.cycles = {cid: c for cid, c in self.cycles.items() if c.readings}
@@ -158,10 +190,11 @@ class CreditAnalysis:
                 """, (account, cycle.start - BOUNDARY_TOLERANCE, first.time, plan, slot, minutes,
                       cycle.reset, BOUNDARY_TOLERANCE, first.percent)).fetchone()
                 if earlier and earlier[0] < first.time:
-                    cycle.readings.insert(0, Reading(*earlier))
-        first = min(min(c.start, c.readings[0].time) for c in self.cycles.values())
+                    cycle.earlier = Reading(*earlier)
+        first = min(min(c.start, (c.earlier or c.readings[0]).time) for c in self.cycles.values())
         self.through = max(through, max(c.readings[-1].time for c in self.cycles.values()))
-        self.usage = UsageIndex(connection, first, self.through, rates)
+        self.usage = UsageIndex(connection, first, self.through, rates, hours,
+                                previous.usage if previous else None)
         foreign = {r[0] for r in connection.execute("""
             SELECT DISTINCT fetched_at FROM quota_value_observations
             WHERE account_key != ? AND fetched_at BETWEEN ? AND ?
@@ -175,7 +208,8 @@ class CreditAnalysis:
         groups = defaultdict(list)
         for cycle in self.cycles.values():
             segment = []
-            for read in cycle.readings:
+            readings = chain((cycle.earlier,), cycle.readings) if cycle.earlier else cycle.readings
+            for read in readings:
                 if segment and (read.percent < segment[-1].percent or
                                 self.crosses_account(segment[-1].time, read.time)):
                     groups[cycle.scope].append((segment[0].time, segment[-1].time,
@@ -263,6 +297,9 @@ class QuotaCredits:
             return report
         fetched = report.get("fetched_at")
         through = datetime.fromisoformat(fetched).timestamp() if fetched else 0.
+        return self.prepare(account, through).attach(report)
+
+    def prepare(self, account, through=0.) -> CreditAnalysis:
         with self.lock, self.database.history_reader() as connection:
             connection.execute("BEGIN")
             # Rates can arrive after a scan, without any new quota readings.
@@ -271,17 +308,22 @@ class QuotaCredits:
                 (CREDIT_CACHE_KEY, SPEED_CACHE_KEY),
             )}
             rates = CreditRates.from_cache(cached.get(CREDIT_CACHE_KEY), cached.get(SPEED_CACHE_KEY))
-            signature = (account, rates, *connection.execute("""
-                SELECT (SELECT MAX(id) FROM quota_value_observations),
-                       (SELECT value FROM metadata WHERE key='last_scan')
-            """).fetchone())
+            hours = dict(connection.execute("SELECT hour, version FROM quota_usage_hours"))
+            observation_id = connection.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM quota_value_observations"
+            ).fetchone()[0]
+            signature = (account, rates, hours, observation_id)
             has_archive = connection.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name='quota_account_reads'"
             ).fetchone()
             if has_archive:
                 signature += (connection.execute("SELECT MAX(id) FROM quota_account_reads").fetchone()[0],)
             if signature != self.signature or through > self.analysis.through:
-                self.analysis = CreditAnalysis(connection, account, through, rates)
+                previous = self.analysis if self.signature and self.signature[0] == account else None
+                if previous and previous.observation_id > observation_id:
+                    previous = None
+                self.analysis = CreditAnalysis(
+                    connection, account, through, rates, hours, observation_id, previous,
+                )
                 self.signature = signature
-            analysis = self.analysis
-        return analysis.attach(report)
+            return self.analysis

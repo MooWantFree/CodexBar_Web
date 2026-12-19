@@ -208,9 +208,11 @@ class PriorityTraceScanner:
             uri = f"{self.path.resolve().as_uri()}?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
                 connection.execute("PRAGMA query_only = ON")
-                bounds = connection.execute(
-                    "SELECT COALESCE(MAX(id), 0), MIN(ts), MAX(ts) FROM logs"
-                ).fetchone()
+                # Separate scalar aggregates let SQLite seek each index endpoint.
+                bounds = connection.execute("""
+                    SELECT (SELECT COALESCE(MAX(id), 0) FROM logs),
+                           (SELECT MIN(ts) FROM logs), (SELECT MAX(ts) FROM logs)
+                """).fetchone()
                 max_row_id = int(bounds[0])
                 reset = bool(
                     previous

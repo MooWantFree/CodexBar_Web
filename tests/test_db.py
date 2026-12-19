@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -368,6 +369,32 @@ def test_distinct_models_keeps_only_reportable_effective_models(
     ]
 
 
+def test_storage_stats_refresh_after_recent_and_historical_changes(
+    alias_database: Database, alias_event: dict[str, Any],
+) -> None:
+    db = alias_database
+    hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    with db.connect() as connection:
+        db._insert_events(connection, db._event_list([
+            {**alias_event, "event_id": "old", "service_tier": "standard",
+             "timestamp_utc": (hour - timedelta(seconds=1)).isoformat()},
+            {**alias_event, "event_id": "live", "timestamp_utc": hour.isoformat()},
+        ]))
+    stats = db.storage_stats()
+    assert (stats["standard_events"], stats["unknown_events"]) == (1, 1)
+    with db.connect() as connection:
+        connection.execute("UPDATE usage_events SET service_tier='priority' WHERE event_id='live'")
+        connection.execute(
+            "INSERT INTO trace_coverage VALUES ('log','id','2026-01-01','2026-01-02','2026-01-02')"
+        )
+    stats = db.storage_stats()
+    assert (stats["standard_events"], stats["priority_events"]) == (1, 1)
+    assert stats["trace_coverage_intervals"] == 1
+    with db.connect() as connection:
+        connection.execute("UPDATE usage_events SET service_tier='priority' WHERE event_id='old'")
+    assert db.storage_stats()["priority_events"] == 2
+
+
 def test_storage_stats_count_all_reportable_tiers_and_file_errors(
     alias_database: Database, alias_event: dict[str, Any]
 ) -> None:
@@ -402,6 +429,20 @@ def test_storage_stats_count_all_reportable_tiers_and_file_errors(
         "events": 4, "files": 2, "parse_errors": 5,
         "standard_events": 1, "priority_events": 1, "unknown_events": 1, "custom_events": 1,
     }
+
+
+def test_date_bounds_skip_excluded_edges(alias_database, alias_event):
+    assert alias_database.date_bounds() == (None, None)
+    with alias_database.connect() as connection:
+        Database._insert_events(connection, Database._event_list([
+            {**alias_event, "event_id": str(day), "local_date": f"2026-09-{day}"}
+            for day in range(10, 14)
+        ]))
+        connection.executemany(
+            "INSERT INTO usage_event_exclusions VALUES (?, 'duplicate', 1, '2026-09-20')",
+            [("10",), ("13",)],
+        )
+    assert alias_database.date_bounds() == ("2026-09-11", "2026-09-12")
 
 
 def test_fetch_events_preserves_columns_order_and_exact_project_range(

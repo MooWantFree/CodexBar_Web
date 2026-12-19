@@ -75,9 +75,10 @@ def credit_charge(name, tier, inputs, cached, output, timestamp, card: CreditRat
     return model, charge
 
 
-def credit_basis(events: list[dict], card: CreditRates = BUNDLED_RATES) -> dict:
-    amounts = Counter()
-    unknown = 0
+def credit_basis(events: list[dict], card: CreditRates = BUNDLED_RATES, *, prior=None) -> dict:
+    amounts = Counter(prior["models"]) if prior else Counter()
+    unknown = prior["unpriced_calls"] if prior else 0
+    calls = prior["calls"] if prior else 0
     for event in events:
         model, charge = credit_charge(
             event.get("pricing_model") or event.get("model"), event.get("service_tier"),
@@ -88,4 +89,4 @@ def credit_basis(events: list[dict], card: CreditRates = BUNDLED_RATES) -> dict:
             unknown += 1
         else:
             amounts[model] += charge
-    return {"models": dict(amounts), "unpriced_calls": unknown, "calls": len(events)}
+    return {"models": dict(amounts), "unpriced_calls": unknown, "calls": calls + len(events)}

@@ -9,6 +9,7 @@ import logging
 import re
 import sqlite3
 import threading
+from collections import defaultdict
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -35,9 +36,9 @@ from .pricing import PriceCatalog
 from .pricing_store import PricingStore
 from .proxy import PROXY_URL_METADATA_KEY, saved_proxy_url, validate_proxy_url
 from .quota import QuotaService
-from .quota_value import build_quota_value_report
 from .quota_value_history import QuotaValueHistory
 from .reports import (
+    ReportBuckets,
     build_project_daily_report,
     build_projects_report,
     build_report,
@@ -47,6 +48,7 @@ from .reports import (
 )
 from .scanner import SESSION_LOG_DIRECTORIES, ScanResult, SessionScanner
 from .session_quota import SessionQuotaHistory
+from .summary_hours import SummaryHours
 
 QUOTA_SAMPLE_INTERVAL_SECONDS = 65
 PRICING_CHECK_INTERVAL_SECONDS = 15 * 60
@@ -221,6 +223,22 @@ def _is_same_origin(request: Request) -> bool:
         return False
 
 
+def _session_subtree(key: str, metadata: dict) -> set[str]:
+    children = defaultdict(list)
+    for child, info in metadata.items():
+        parent = info.get("parent_session_id")
+        if parent:
+            children[parent].append(child)
+    identities = {key}
+    pending = [key]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in identities:
+                identities.add(child)
+                pending.append(child)
+    return identities
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     active_settings = settings or Settings.from_env()
     database = Database(active_settings.database_path)
@@ -242,12 +260,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timezone=active_settings.timezone,
     )
     session_quotas = SessionQuotaHistory(database)
+    summary_hours = SummaryHours(database, pricing, active_settings.timezone)
     package_dir = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=package_dir / "templates")
 
     scan_lock = asyncio.Lock()
     log_directory_changed = asyncio.Event()
     pricing_refresh_lock = asyncio.Lock()
+    summary_refresh = asyncio.Event()
     initial_task: asyncio.Task | None = None
     quota_condition = asyncio.Condition()
     quota_tasks: set[asyncio.Task] = set()
@@ -306,7 +326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 quota_condition.notify_all()
 
     async def run_scan(
-        application: FastAPI, *, raise_errors: bool = False,
+        application: FastAPI, *, raise_errors: bool = False, incremental: bool = False,
         watched_scanner: SessionScanner | None = None,
         log_paths: list[Path] | None = None,
     ) -> ScanResult | None:
@@ -320,7 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "error": None,
             }
             try:
-                operation = scanner.scan if watched_scanner is None else partial(
+                operation = scanner.scan if not incremental and watched_scanner is None else partial(
                     scanner.scan, incremental_tiers=True, log_paths=log_paths,
                 )
                 result = await run_worker(operation)
@@ -347,6 +367,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 or result.priority_trace.get("reset")
             ):
                 application.state.usage_revision = result.finished_at
+            if watched_scanner is None:
+                summary_refresh.set()
             return result
 
     async def run_worker(operation, *args):
@@ -376,6 +398,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ) or None
                     updated = (result["updated_models"] or result["speed_multipliers_updated"]
                                or result["credit_rates_updated"])
+                    if updated:
+                        summary_refresh.set()
                     state = "partial" if error and updated else "error" if error else "complete"
                 application.state.pricing_refresh_status.update(state=state, error=error)
             except asyncio.CancelledError:
@@ -386,6 +410,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 logging.getLogger(__name__).exception("Automatic pricing refresh failed")
             finally:
                 application.state.pricing_refresh_status["finished_at"] = datetime.now(UTC).isoformat()
+
+    async def warm_summaries() -> None:
+        while True:
+            await summary_refresh.wait()
+            summary_refresh.clear()
+            try:
+                cutoff = datetime.now(UTC).isoformat()[:13]
+                for mode in ("snapshot", "current"):
+                    ranges = await run_worker(summary_hours.warm_ranges, mode, cutoff)
+                    for lower, upper in ranges:
+                        await run_worker(summary_hours.warm, mode, cutoff, lower, upper)
+                        await asyncio.sleep(0.05)
+            except Exception:
+                logging.getLogger(__name__).exception("Could not prepare hourly summaries")
 
     async def watch_session_logs(application: FastAPI) -> None:
         catch_up = False
@@ -442,6 +480,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if active_settings.scan_interval_minutes > 0 else None
         )
         initial_task = asyncio.create_task(run_scan(application))
+        summary_task = asyncio.create_task(warm_summaries())
         application.state.pricing_refresh_status = {
             "state": "queued", "started_at": None, "finished_at": None, "error": None,
         }
@@ -453,7 +492,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             force = False
             while True:
                 try:
-                    await quota_operation("read", force=force, wait_on_cancel=True)
+                    reading = await quota_operation("read", force=force, wait_on_cancel=True)
+                    if not force and reading.get("reset_history_scope"):
+                        # Build the initial index once, off the navigation and
+                        # live-read paths. Later requests apply changes lazily.
+                        await quota_operation("prepare_credits", wait_on_cancel=True)
                 except Exception:
                     logging.getLogger(__name__).exception("Automatic quota sampling failed")
                 # Start with a baseline, then collect fresh evidence even when
@@ -484,7 +527,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # A native dialog can outlive its HTTP caller. Close its child
             # process so the executor cannot keep shutdown waiting for input.
             await asyncio.to_thread(folder_picker.close)
-            tasks = [initial_task, pricing_task, pricing_check_task, quota_sampling_task]
+            tasks = [initial_task, pricing_task, pricing_check_task, quota_sampling_task, summary_task]
             if periodic_task:
                 tasks.append(periodic_task)
             if watch_task:
@@ -524,17 +567,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def load_range_events(
         selected: ReportRange, project_key: str | None = None,
+        *, session_ids: set[str] | None = None,
     ) -> tuple[list[dict], PriceCatalog]:
         events = database.fetch_events(
             selected.start, selected.end, project_key,
             start_at=selected.start_at, end_before=selected.end_before,
+            session_ids=session_ids, report_only=True,
         )
         return pricing.prepare_report_events(events, selected.price_mode)
-
-    async def range_events(
-        selected: ReportRange, project_key: str | None = None,
-    ) -> tuple[list[dict], PriceCatalog]:
-        return await asyncio.to_thread(load_range_events, selected, project_key)
 
     range_dependency = Depends(report_range)
 
@@ -552,7 +592,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/ui-config")
-    async def frontend_config() -> dict[str, str]:
+    def frontend_config() -> dict[str, str]:
         return ui_config()
 
     @app.get("/api/settings")
@@ -654,7 +694,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/resets", response_class=HTMLResponse)
     @app.get("/quota-value", response_class=HTMLResponse)
     @app.get("/sessions", response_class=HTMLResponse)
-    async def index(request: Request) -> HTMLResponse:
+    def index(request: Request) -> HTMLResponse:
         config = ui_config()
         return templates.TemplateResponse(
             request=request,
@@ -671,10 +711,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    # Keep one immutable prefix per app. Concurrent readers only update private
+    # copies, and a different range or price mode never shares the same totals.
+    summary_prefix: tuple[ReportRange, tuple, ReportBuckets] | None = None
+
+    def range_summary(selected: ReportRange) -> dict:
+        nonlocal summary_prefix
+        cutoff = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        hour = cutoff[:13]
+        version = database.report_versions(hour)[1]
+        cached = summary_prefix
+        prefix = cached[2] if cached and cached[:2] == (selected, version) else None
+        if prefix:
+            events, catalog = load_range_events(replace(selected, start_at=cutoff))
+            if version != database.report_versions(hour)[1]:
+                prefix = None
+        if not prefix:
+            result = summary_hours.load(
+                selected.price_mode, version, selected.start, selected.end,
+                selected.start_at, selected.end_before,
+            ) if not selected.start_at or selected.start_at < cutoff else None
+            if result is None:
+                events, catalog = load_range_events(selected)
+            else:
+                prefix, events, catalog = result
+                summary_prefix = selected, version, prefix
+        return build_report(events, catalog, start=selected.start, end=selected.end,
+                            timezone=active_settings.timezone, completed=prefix)
+
     def summary_response(selected: ReportRange) -> JSONResponse:
-        events, catalog = load_range_events(selected)
-        report = build_report(events, catalog, start=selected.start, end=selected.end,
-                              timezone=active_settings.timezone)
+        report = range_summary(selected)
         report["range"].update(selected.public())
         report["storage"] = database.storage_stats()
         last_scan = database.get_metadata("last_scan")
@@ -686,16 +752,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Large ranges must not block navigation, health checks or quota reads.
         return await asyncio.to_thread(summary_response, selected)
 
+    # Keep aggregation and large JSON responses in FastAPI's worker pool,
+    # including when a user navigates away before a long report finishes.
     @app.get("/api/sessions")
-    async def sessions(selected: ReportRange = range_dependency) -> dict:
-        events, catalog = await range_events(selected)
+    def sessions(selected: ReportRange = range_dependency) -> JSONResponse:
+        events, catalog = load_range_events(selected)
         rows = build_sessions_report(events, catalog, database.session_titles(),
                                      database.session_metadata())
-        return {"range": selected.public(), "sessions": rows,
-                "inferred_price_calls": sum(row["inferred_price_calls"] for row in rows)}
+        return JSONResponse({"range": selected.public(), "sessions": rows,
+                            "inferred_price_calls": sum(row["inferred_price_calls"] for row in rows)})
 
     @app.get("/api/sessions/detail")
-    async def session_detail(
+    def session_detail(
         session: str = Query(min_length=1), offset: int = Query(default=0, ge=0),
         limit: int = Query(default=50, ge=1, le=200), selected: ReportRange = range_dependency,
         sort_by: Literal["timestamp", "service_tier", "input_tokens", "cached_input_tokens",
@@ -703,10 +771,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                          "price_snapshot"] = Query(default="timestamp"),
         sort_direction: Literal["ascending", "descending"] = Query(default="descending"),
         scope: Literal["tree", "self"] = Query(default="self"),
-    ) -> dict:
-        all_events, catalog = await range_events(selected)
-        groups = build_sessions_report(all_events, catalog, database.session_titles(),
-                                       database.session_metadata())
+    ) -> JSONResponse:
+        # Include descendants even for self: they can establish an otherwise
+        # empty ancestor in this range. The report still resolves cycles.
+        metadata = database.session_metadata()
+        all_events, catalog = load_range_events(
+            selected, session_ids=_session_subtree(session, metadata),
+        )
+        # Share prices only within this request, across tree totals, trend
+        # buckets and request rows. A later request can have different rates.
+        prices = {}
+        groups = build_sessions_report(
+            all_events, catalog, database.session_titles(), metadata, prices=prices,
+        )
         if scope == "tree":
             session_row = next((row for row in groups if row["key"] == session), None)
             session_ids = set(session_row["session_ids"]) if session_row else set()
@@ -719,15 +796,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         events = list({event["event_id"]: event for event in all_events
                        if session_key(event) in session_ids}.values())
         report = build_report(events, catalog, start=selected.start, end=selected.end,
-                              timezone=active_settings.timezone)
+                              timezone=active_settings.timezone, prices=prices)
         report["range"].update(selected.public())
         report["scope"] = scope
         report["session"] = session_row
-        rows = request_rows(events, catalog)
+        report["request_count"] = len(events)
+        report["offset"] = offset
+        if sort_by == "timestamp":
+            # Preserve reverse insertion order for ties, including timestamps
+            # with different fractional precision. Only serialize this page.
+            events.reverse()
+            events.sort(key=lambda e: datetime.fromisoformat(e["timestamp_utc"]),
+                        reverse=sort_direction == "descending")
+            report["requests"] = request_rows(
+                events[offset:offset + limit], catalog, reverse=False, prices=prices,
+            )
+            return JSONResponse(report)
+        rows = request_rows(events, catalog, prices=prices)
 
         def sort_value(row: dict):
-            if sort_by == "timestamp":
-                return datetime.fromisoformat(row["timestamp"])
             if sort_by == "service_tier":
                 return {"priority": "Fast", "standard": "Standard"}.get(row[sort_by], "未知")
             if sort_by == "price_snapshot":
@@ -749,9 +836,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         known.sort(key=lambda item: item[0], reverse=sort_direction == "descending")
         ordered = [row for _, row in known] + unknown
         report["requests"] = ordered[offset:offset + limit]
-        report["request_count"] = len(events)
-        report["offset"] = offset
-        return report
+        return JSONResponse(report)
 
     @app.get("/api/sessions/{key}/quota")
     async def session_quota_records(
@@ -761,41 +846,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         identities = {key}
         if include_children:
             metadata = await asyncio.to_thread(database.session_metadata)
-            pending = [key]
-            while pending:
-                parent = pending.pop()
-                children = {child for child, info in metadata.items()
-                            if info.get("parent_session_id") == parent} - identities
-                identities.update(children)
-                pending.extend(children)
+            identities = _session_subtree(key, metadata)
         return await asyncio.to_thread(
             session_quotas.records, session_ids=identities, offset=offset, limit=limit,
         )
 
     @app.post("/api/scan")
     async def scan() -> dict:
-        result = await run_scan(app, raise_errors=True)
+        # Discover all files, but reconcile all historical tiers and prices
+        # only on startup and scheduled scans.
+        result = await run_scan(app, raise_errors=True, incremental=True)
         await refresh_automatic_pricing(app)
         return result.to_dict()
 
     @app.get("/api/projects")
-    async def projects(selected: ReportRange = range_dependency) -> dict:
-        events, catalog = await range_events(selected)
+    def projects(selected: ReportRange = range_dependency) -> JSONResponse:
+        events, catalog = load_range_events(selected)
         report = build_projects_report(
             events, catalog, start=selected.start, end=selected.end,
         )
         report["range"].update(selected.public())
-        return report
+        return JSONResponse(report)
 
     @app.get("/api/projects/daily")
-    async def project_daily(
+    def project_daily(
         project: str = Query(min_length=1),
         selected: ReportRange = range_dependency,
-    ) -> dict:
-        identity = await asyncio.to_thread(database.project_identity, project)
+    ) -> JSONResponse:
+        identity = database.project_identity(project)
         if identity is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-        events, catalog = await range_events(selected, project)
+        events, catalog = load_range_events(selected, project)
         report = build_project_daily_report(
             events,
             catalog,
@@ -806,7 +887,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timezone=active_settings.timezone,
         )
         report["range"].update(selected.public())
-        return report
+        return JSONResponse(report)
 
     @app.get("/api/pricing")
     async def get_pricing() -> dict:
@@ -839,10 +920,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             report = service.saved_value(price_mode=price_mode, include_credits=include_credits)
             if report is None:
                 snapshot = service.cached or QuotaService._empty("unavailable", "请先读取账号额度。")
-                report = build_quota_value_report(
-                    snapshot, database, pricing,
-                    price_mode=price_mode, timezone=active_settings.timezone,
-                )
+                report = value_history.live_report(snapshot, price_mode)
                 report.update({name: snapshot.get(name) for name in (
                     "history_mode", "history_label", "history_fetched_at",
                 )})
@@ -893,7 +971,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/pricing/refresh")
     async def refresh_pricing() -> dict:
         async with pricing_refresh_lock:
-            return await run_worker(pricing.refresh)
+            result = await run_worker(pricing.refresh)
+            summary_refresh.set()
+            return result
 
     @app.put("/api/pricing/models/{model}/override")
     async def set_price_override(model: str, payload: PriceOverrideRequest) -> dict:
@@ -911,21 +991,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        summary_refresh.set()
         return {"model": model.strip().lower(), "updated": True}
 
     @app.delete("/api/pricing/models/{model}/override")
     async def delete_price_override(model: str) -> dict:
         deleted = await asyncio.to_thread(pricing.delete_override, model)
+        if deleted:
+            summary_refresh.set()
         return {"model": model.strip().lower(), "deleted": deleted}
 
     @app.get("/api/export.csv")
-    async def export_csv(
+    def export_csv(
         selected: ReportRange = range_dependency,
         grain: Literal["daily", "hourly"] = Query(default="daily"),
     ) -> Response:
-        events, catalog = await range_events(selected)
-        report = build_report(events, catalog, start=selected.start, end=selected.end,
-                              timezone=active_settings.timezone)
+        report = range_summary(selected)
         buffer = io.StringIO(newline="")
         writer = csv.DictWriter(
             buffer,

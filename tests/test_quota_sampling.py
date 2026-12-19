@@ -33,6 +33,28 @@ def sampling_app(tmp_path, monkeypatch, interval=0.02):
     ))
 
 
+def test_startup_prepares_credits_without_blocking_quota_or_dollars(tmp_path, monkeypatch):
+    app = sampling_app(tmp_path, monkeypatch, interval=60)
+    service = app.state.quota
+    started, release = threading.Event(), threading.Event()
+
+    def prepare(account):
+        assert account == "account"
+        assert not service.lock.locked()
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(service, "_fetch", lambda: reading("account", time.time() + WEEK - 60, 1))
+    monkeypatch.setattr(service.value_history.credits, "prepare", prepare)
+    with TestClient(app) as client:
+        try:
+            assert started.wait(3)
+            assert client.get("/api/quota").json()["status"] == "ready"
+            assert client.get("/api/quota/value?include_credits=false").json()["status"] == "ready"
+        finally:
+            release.set()
+
+
 def test_sampling_confirms_an_early_reset_without_browser_requests(tmp_path, monkeypatch):
     app = sampling_app(tmp_path, monkeypatch)
     service = app.state.quota

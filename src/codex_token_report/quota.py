@@ -743,6 +743,12 @@ class QuotaService:
             report.update(self._history_context())
         return self.value_history.credits.enrich(key, report) if include_credits else report
 
+    def prepare_credits(self) -> None:
+        with self.lock:
+            key = self._history_account_key
+        if self.value_history and key:
+            self.value_history.credits.prepare(key)
+
     def live_credit_values(self, snapshot: dict, report: dict) -> dict:
         with self.lock:
             key = self._active_account_key if snapshot is self.cached else None
