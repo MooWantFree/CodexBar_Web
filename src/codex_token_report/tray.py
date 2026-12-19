@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 
 import uvicorn
@@ -38,7 +41,7 @@ def _icon_type(base_icon):
     return DoubleClickIcon
 
 
-def _create_icon(open_page, exit_app):
+def _create_icon(open_page, restart_app, exit_app):
     # Keep GUI imports lazy so ordinary CLI/headless use needs no tray backend.
     try:
         from PIL import Image, ImageDraw
@@ -68,19 +71,32 @@ def _create_icon(open_page, exit_app):
         "codex-token-report", image, "Codex Token Report",
         menu=Menu(
             MenuItem("打开网页", open_page, default=Icon.HAS_DEFAULT_ACTION),
+            MenuItem("重启", restart_app),
             MenuItem("退出", exit_app),
         ),
     )
 
 
-def _run_server(settings: Settings, instance: InstanceLock, *, open_browser: bool) -> None:
-    with bind_server(settings) as (actual, listener):
-        _serve_bound(actual, listener, instance, open_browser=open_browser)
+def _restart(settings: Settings) -> None:
+    # Start a fresh interpreter so code updates take effect. Keep the actual
+    # bound port and let the new process read any directory saved in the UI.
+    command = [
+        sys.executable, "-m", "codex_token_report.cli", "--tray", "--no-browser",
+        "--host", settings.host, "--port", str(settings.port),
+        "--data-dir", str(settings.data_dir), "--timezone", settings.timezone,
+        "--scan-interval-minutes", str(settings.scan_interval_minutes),
+    ]
+    if settings.codex_home_explicit:
+        command.extend(["--codex-home", str(settings.codex_home)])
+    if os.name == "nt":
+        subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        os.execv(sys.executable, command)
 
 
 def _serve_bound(
     settings: Settings, listener: socket.socket, instance: InstanceLock, *, open_browser: bool,
-) -> None:
+) -> bool:
     server = uvicorn.Server(uvicorn.Config(
         create_app(settings), host=settings.host, port=settings.port,
         log_config=None, log_level="info",
@@ -89,6 +105,7 @@ def _serve_bound(
     finished = threading.Event()
     tray_ready = threading.Event()
     failures: list[BaseException] = []
+    restart_requested = False
 
     def open_page(icon=None, item=None):
         if server.started and not server.should_exit:
@@ -98,7 +115,13 @@ def _serve_bound(
         server.should_exit = True
         icon.stop()
 
-    icon = _create_icon(open_page, exit_app)
+    def restart_app(icon, item=None):
+        nonlocal restart_requested
+        if not server.should_exit:
+            restart_requested = True
+            exit_app(icon)
+
+    icon = _create_icon(open_page, restart_app, exit_app)
 
     def serve():
         try:
@@ -143,6 +166,7 @@ def _serve_bound(
         raise RuntimeError("托盘服务异常退出，请查看 tray.log") from failures[0]
     if not server.started:
         raise RuntimeError("本地 Web 服务未能启动，请查看 tray.log")
+    return restart_requested
 
 
 def run_tray(settings: Settings, *, open_browser: bool = True) -> None:
@@ -150,12 +174,21 @@ def run_tray(settings: Settings, *, open_browser: bool = True) -> None:
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("托盘模式必须从主线程启动。")
 
-    with single_instance(settings, open_browser=open_browser) as instance:
-        if instance is not None:
-            _run_with_logging(settings, instance, open_browser=open_browser)
+    with _tray_logging(settings):
+        with single_instance(settings, open_browser=open_browser) as instance:
+            if instance is None:
+                return
+            with bind_server(settings) as (actual, listener):
+                restart = _serve_bound(actual, listener, instance, open_browser=open_browser)
+        # Release the socket and single-instance lock before launching the
+        # replacement, otherwise it could mistake this process for the owner.
+        if restart:
+            logging.getLogger(__name__).info("Restarting tray on %s", browser_url(actual))
+            _restart(actual)
 
 
-def _run_with_logging(settings: Settings, instance: InstanceLock, *, open_browser: bool) -> None:
+@contextmanager
+def _tray_logging(settings: Settings):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(
         settings.data_dir / "tray.log", maxBytes=2 * 1024 * 1024,
@@ -167,7 +200,7 @@ def _run_with_logging(settings: Settings, instance: InstanceLock, *, open_browse
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        _run_server(settings, instance, open_browser=open_browser)
+        yield
     except BaseException:
         logger.exception("Tray application stopped")
         raise

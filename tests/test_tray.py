@@ -35,13 +35,17 @@ def test_cli_passes_tray_settings_and_browser_preference(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows tray backend")
-def test_tray_opens_once_on_double_click_and_has_two_menu_items():
+def test_tray_opens_once_on_double_click_and_dispatches_menu_actions():
     from pystray._util import win32
 
     actions = []
-    icon = tray._create_icon(lambda *_: actions.append("open"), lambda *_: actions.append("exit"))
+    icon = tray._create_icon(
+        lambda *_: actions.append("open"),
+        lambda *_: actions.append("restart"),
+        lambda *_: actions.append("exit"),
+    )
     try:
-        assert [item.text for item in icon.menu.items] == ["打开网页", "退出"]
+        assert [item.text for item in icon.menu.items] == ["打开网页", "重启", "退出"]
         icon._on_notify(0, win32.WM_LBUTTONUP)
         assert actions == []
         icon._on_notify(0, tray.WM_LBUTTONDBLCLK)
@@ -49,7 +53,8 @@ def test_tray_opens_once_on_double_click_and_has_two_menu_items():
         assert actions == ["open"]
         icon.menu.items[0](icon)
         icon.menu.items[1](icon)
-        assert actions == ["open", "open", "exit"]
+        icon.menu.items[2](icon)
+        assert actions == ["open", "open", "restart", "exit"]
     finally:
         # This icon never entered run(), so release its registered window class.
         icon._unregister_class(icon._atom)
@@ -75,7 +80,7 @@ def test_service_continues_until_tray_exit_and_finishes_shutdown(
     class Icon:
         visible = False
 
-        def __init__(self, open_page, exit_app):
+        def __init__(self, open_page, restart_app, exit_app):
             self.open_page, self.exit_app = open_page, exit_app
             self.closed = threading.Event()
 
@@ -127,6 +132,61 @@ def test_service_continues_until_tray_exit_and_finishes_shutdown(
     assert "Application shutdown complete" in (tmp_path / "tray.log").read_text(encoding="utf-8")
 
 
+def test_restart_releases_port_and_instance_lock_before_relaunch(tmp_path, monkeypatch):
+    settings = Settings(codex_home=tmp_path, data_dir=tmp_path, port=0)
+    launches = []
+
+    class Icon:
+        def __init__(self, open_page, restart_app, exit_app):
+            self.restart_app = restart_app
+
+        def stop(self):
+            pass
+
+        def run(self, setup):
+            setup(self)
+            assert (tmp_path / ".instance.json").exists()
+            self.restart_app(self)
+            self.restart_app(self)
+
+    def relaunch(actual):
+        assert actual.port != 0
+        assert not (tmp_path / ".instance.json").exists()
+        assert not any(t.name == "codex-report-server" for t in threading.enumerate())
+        with tray.single_instance(actual, open_browser=False, timeout=0) as owner:
+            assert owner is not None
+            with tray.bind_server(actual) as (bound, _):
+                assert bound.port == actual.port
+        launches.append(actual)
+
+    monkeypatch.setattr(tray, "create_app", lambda _: FastAPI())
+    monkeypatch.setattr(tray, "_create_icon", Icon)
+    monkeypatch.setattr(tray, "_restart", relaunch)
+    tray.run_tray(settings, open_browser=False)
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize("explicit_home", [False, True])
+def test_restart_preserves_cli_settings_without_another_browser(tmp_path, monkeypatch, explicit_home):
+    settings = Settings(
+        codex_home=tmp_path / "日志 目录", codex_home_explicit=explicit_home,
+        data_dir=tmp_path / "report data", timezone="Asia/Shanghai",
+        host="::1", port=20007, scan_interval_minutes=0,
+    )
+    commands = []
+    monkeypatch.setattr(tray.subprocess, "Popen", lambda cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(tray.os, "execv", lambda exe, cmd: commands.append(cmd))
+    tray._restart(settings)
+    command, = commands
+    assert command[:3] == [sys.executable, "-m", "codex_token_report.cli"]
+    args = cli._parser().parse_args(command[3:])
+    assert args.tray and args.no_browser
+    assert args.host == settings.host and args.port == settings.port
+    assert args.timezone == settings.timezone and args.scan_interval_minutes == 0
+    assert args.data_dir == settings.data_dir
+    assert args.codex_home == (settings.codex_home if explicit_home else None)
+
+
 def test_server_failure_closes_tray_instead_of_leaving_orphan(tmp_path, monkeypatch):
     class Icon:
         def __init__(self, *_):
@@ -175,9 +235,9 @@ def test_native_backend_needs_no_windows_api(monkeypatch, platform, has_default)
     )
     monkeypatch.setitem(sys.modules, "pystray", backend)
     monkeypatch.setattr(tray.sys, "platform", platform)
-    icon = tray._create_icon(lambda *_: None, lambda *_: None)
+    icon = tray._create_icon(lambda *_: None, lambda *_: None, lambda *_: None)
     assert type(icon) is NativeIcon
-    assert [item.text for item in icon.menu] == ["打开网页", "退出"]
+    assert [item.text for item in icon.menu] == ["打开网页", "重启", "退出"]
     assert icon.menu[0].default is has_default
 
 
@@ -186,14 +246,14 @@ def test_menuless_backend_is_rejected_before_starting_service(monkeypatch):
         Icon=SimpleNamespace(HAS_MENU=False), Menu=None, MenuItem=None,
     ))
     with pytest.raises(RuntimeError, match="不支持菜单"):
-        tray._create_icon(lambda *_: None, lambda *_: None)
+        tray._create_icon(lambda *_: None, lambda *_: None, lambda *_: None)
     assert not any(thread.name == "codex-report-server" for thread in threading.enumerate())
 
 
 def test_missing_backend_explains_desktop_dependencies(monkeypatch):
     monkeypatch.setitem(sys.modules, "pystray", None)
     with pytest.raises(RuntimeError, match="tray-linux"):
-        tray._create_icon(lambda *_: None, lambda *_: None)
+        tray._create_icon(lambda *_: None, lambda *_: None, lambda *_: None)
 
 
 def test_tray_requires_main_thread(tmp_path):
