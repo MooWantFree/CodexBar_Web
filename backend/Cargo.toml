@@ -7,16 +7,19 @@ license = "GPL-3.0-only"
 default-run = "codex-token-report"
 
 [features]
-desktop = ["dep:wry"]
-linux-tray = ["dep:gtk", "dep:tray-icon"]
+default = ["web"]
+web = ["dep:axum", "dep:tokio-stream", "dep:tao", "dep:rfd"]
+desktop = ["web", "dep:wry"]
+linux-tray = ["web", "dep:gtk", "dep:tray-icon"]
 
 [[bin]]
 name = "codex-token-report"
 path = "src/main.rs"
+required-features = ["web"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", optional = true }
 chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["env","derive"] }
@@ -39,7 +42,7 @@ serde_urlencoded = "0.7"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features=["full"] }
-tokio-stream = {version = "0.1",features=["sync"]}
+tokio-stream = {version = "0.1",features=["sync"],optional=true}
 toml = "0.9"
 url = "2"
 uuid = { version="1", features=["v4"] }
@@ -47,8 +50,8 @@ wry = {version = "0.54",optional=true}
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.21"
-tao = "0.34"
-rfd = {version="0.15",default-features=false}
+tao = { version="0.34", optional=true }
+rfd = {version="0.15",default-features=false,optional=true}
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = {version="0.18", optional=true}

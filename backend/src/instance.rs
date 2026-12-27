@@ -15,6 +15,14 @@ pub struct Instance {
 }
 impl Instance {
     pub fn acquire(dir: &Path, open_page: bool) -> Result<Option<Self>> {
+        Self::acquire_for(dir, open_page, false)
+    }
+
+    pub fn acquire_gui(dir: &Path) -> Result<Option<Self>> {
+        Self::acquire_for(dir, true, true)
+    }
+
+    fn acquire_for(dir: &Path, open_page: bool, gui: bool) -> Result<Option<Self>> {
         fs::create_dir_all(dir)?;
         let ready = dir.join(".instance.json");
         let mut file = OpenOptions::new()
@@ -40,20 +48,23 @@ impl Instance {
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(33) => {}
                 Err(e) => return Err(e.into()),
             }
-            if let Some(url) = fs::read(&ready)
+            if let Some(info) = fs::read(&ready)
                 .ok()
                 .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-                .and_then(|v| {
-                    v["url"]
-                        .as_str()
-                        .filter(|s| s.starts_with("http://"))
-                        .map(str::to_owned)
-                })
             {
-                if open_page {
-                    open::that_detached(url)?
+                if info["gui"] == true {
+                    fs::write(dir.join(".gui-activate"), [])?;
+                    return Ok(None);
                 }
-                return Ok(None);
+                if let Some(url) = info["url"].as_str().filter(|s| s.starts_with("http://")) {
+                    if gui {
+                        bail!("该数据目录已有 Web 服务运行，请先退出旧服务。")
+                    }
+                    if open_page {
+                        open::that_detached(url.to_owned())?
+                    }
+                    return Ok(None);
+                }
             }
             if start.elapsed() >= Duration::from_secs(30) {
                 bail!("已有实例仍在启动或退出，请稍后重试。")
@@ -61,12 +72,16 @@ impl Instance {
             std::thread::sleep(Duration::from_millis(100))
         }
     }
+    pub fn publish_gui(&self) -> Result<()> {
+        self.publish_info(json!({"pid": std::process::id(), "gui": true}))
+    }
+
     pub fn publish(&self, url: &str) -> Result<()> {
+        self.publish_info(json!({"pid":std::process::id(),"url":url}))
+    }
+    fn publish_info(&self, info: Value) -> Result<()> {
         let temp = self.ready.with_extension("tmp");
-        fs::write(
-            &temp,
-            json!({"pid":std::process::id(),"url":url}).to_string(),
-        )?;
+        fs::write(&temp, info.to_string())?;
         fs::rename(temp, &self.ready)?;
         Ok(())
     }

@@ -1,0 +1,368 @@
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono_tz::Tz;
+use codex_report::{
+    db,
+    quota::{self, QuotaRequest},
+    range::Range,
+    report::{self, Report},
+    service::State,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Instant,
+};
+
+pub type Params = HashMap<String, String>;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Page {
+    #[default]
+    Overview,
+    Ledger,
+    Projects,
+    Sessions,
+    Resets,
+    Value,
+    Settings,
+}
+impl Page {
+    pub const ALL: [Page; 7] = [
+        Self::Overview,
+        Self::Ledger,
+        Self::Projects,
+        Self::Sessions,
+        Self::Resets,
+        Self::Value,
+        Self::Settings,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "usageOverview",
+            Self::Ledger => "dailyLedger",
+            Self::Projects => "projectUsage",
+            Self::Sessions => "sessionUsage",
+            Self::Resets => "resetHistory",
+            Self::Value => "quotaValue",
+            Self::Settings => "settings",
+        }
+    }
+    pub fn usage(self) -> bool {
+        matches!(
+            self,
+            Self::Overview | Self::Ledger | Self::Sessions | Self::Projects
+        )
+    }
+}
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Preferences {
+    pub lang: String,
+    pub theme: String,
+    pub page: Page,
+    pub bounds: Option<[f32; 4]>,
+    pub range: Period,
+    pub split: f32,
+    pub widths: HashMap<String, Vec<f32>>,
+    pub hidden: HashMap<String, HashSet<String>>,
+    pub credit: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Period {
+    /// Rolling shortcut in days, zero for all history. None means custom.
+    pub days: Option<u64>,
+    pub start: String,
+    pub end: String,
+    pub exact: Option<[String; 2]>,
+    pub current: bool,
+    pub hourly: bool,
+}
+impl Default for Period {
+    fn default() -> Self {
+        Self {
+            days: Some(1),
+            start: String::new(),
+            end: String::new(),
+            exact: None,
+            current: false,
+            hourly: false,
+        }
+    }
+}
+impl Period {
+    pub fn grain(&self) -> &'static str {
+        if self.hourly { "hourly" } else { "daily" }
+    }
+    pub fn price(&self) -> &'static str {
+        if self.current { "current" } else { "snapshot" }
+    }
+    pub fn shortcut(&mut self, days: u64, today: NaiveDate, min: Option<NaiveDate>) {
+        let start = if days == 0 {
+            min.unwrap_or(today).min(today)
+        } else {
+            today.checked_sub_days(Days::new(days - 1)).unwrap_or(today)
+        };
+        self.days = Some(days);
+        self.start = format!("{start} 00:00");
+        self.end = format!("{today} 23:59");
+        self.exact = None;
+    }
+    pub fn between(&mut self, a: DateTime<Utc>, b: DateTime<Utc>, zone: Tz) {
+        let (a, b) = (a.min(b), a.max(b));
+        self.days = None;
+        self.start = a.with_timezone(&zone).format("%F %H:%M").to_string();
+        self.end = b.with_timezone(&zone).format("%F %H:%M").to_string();
+        self.exact = Some([a.to_rfc3339(), b.to_rfc3339()]);
+    }
+    pub fn params(&self) -> Params {
+        let mut q = Params::from([("price_mode".into(), self.price().into())]);
+        for (key, v) in [("start", &self.start), ("end", &self.end)] {
+            if let Some((date, time)) = v.trim().split_once(' ') {
+                q.insert(key.into(), date.into());
+                q.insert(format!("{key}_time"), time.trim().into());
+            }
+        }
+        if let Some([a, b]) = &self.exact {
+            q.insert("start_at".into(), a.clone());
+            q.insert("end_at".into(), b.clone());
+        }
+        q
+    }
+    pub fn validate(&self, zone: Tz) -> Result<()> {
+        let q = self.params();
+        ensure!(
+            q.contains_key("start") && q.contains_key("end"),
+            "YYYY-MM-DD HH:MM"
+        );
+        Range::parse(&q, zone.name())?;
+        ensure!(
+            q["end"].parse::<NaiveDate>()? <= Utc::now().with_timezone(&zone).date_naive(),
+            "futureDatesAreUnavailable"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Config,
+    Account,
+    Summary,
+    Projects,
+    Project,
+    Sessions,
+    Session,
+    Usage,
+    Value,
+    History,
+    Readings,
+    Prices,
+    Scan,
+    Home,
+    Proxy,
+    Override,
+    Refresh,
+    Export,
+}
+pub enum Job {
+    Config,
+    Report(Report, Params),
+    Quota(QuotaRequest, Params),
+    Scan { quota: bool },
+    Home(String),
+    Proxy(String),
+    Override(String, Option<Value>),
+    Refresh,
+    Export(PathBuf, String),
+}
+impl Job {
+    pub fn run(self, s: State, requested: Instant) -> Result<Value> {
+        let mut c = s.connection()?;
+        match self {
+            Self::Config => {
+                let mut cfg = s.ui_config(&c)?;
+                cfg["proxy_url"] = json!(db::metadata(&c, "settings.proxy_url")?);
+                cfg["exists"] = s.home().is_dir().into();
+                Ok(cfg)
+            }
+            Self::Report(r, q) => report::query_report(&mut c, &s.config.timezone, r, &q),
+            Self::Quota(r, q) => quota::query_quota(&s.quota, &mut c, r, &q, requested),
+            Self::Scan { quota } => {
+                s.run_scan(true, None, None)?;
+                s.price_check.notify_one();
+                if quota {
+                    quota::query_quota(
+                        &s.quota,
+                        &mut c,
+                        QuotaRequest::Account { refresh: true },
+                        &Params::new(),
+                        Instant::now(),
+                    )
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            Self::Home(path) => s.set_home(&c, &path),
+            Self::Proxy(address) => s.set_proxy(&c, Some(address.trim())),
+            Self::Override(model, price) => s.change_price(&mut c, &model, price.as_ref()),
+            Self::Refresh => s.refresh(true),
+            Self::Export(file, csv) => {
+                std::fs::write(&file, csv)?;
+                Ok(json!(file))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Results {
+    values: HashMap<Slot, Value>,
+    pending: HashMap<Slot, u64>,
+    serial: u64,
+}
+impl Results {
+    pub fn get(&self, slot: Slot) -> &Value {
+        self.values.get(&slot).unwrap_or(&Value::Null)
+    }
+    pub fn pending(&self, slot: Slot) -> bool {
+        self.pending.contains_key(&slot)
+    }
+    pub fn start(&mut self, slot: Slot) -> u64 {
+        self.serial += 1;
+        self.pending.insert(slot, self.serial);
+        self.serial
+    }
+    pub fn invalidate(&mut self, slot: Slot) {
+        self.values.remove(&slot);
+        self.pending.remove(&slot);
+    }
+    pub fn accept(&mut self, slot: Slot, ticket: u64) -> bool {
+        if self.pending.get(&slot) != Some(&ticket) {
+            return false;
+        }
+        self.pending.remove(&slot);
+        true
+    }
+    pub fn store(&mut self, slot: Slot, value: Value) {
+        self.values.insert(slot, value);
+    }
+}
+pub fn rows<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v[k].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn txt(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+pub fn num(v: &Value) -> f64 {
+    v.as_f64().unwrap_or_default()
+}
+pub fn stamp(v: &Value) -> Option<DateTime<Utc>> {
+    if let Some(n) = v.as_f64() {
+        DateTime::from_timestamp_micros((n * 1_000_000.).round() as i64)
+    } else {
+        txt(v).parse::<DateTime<Utc>>().ok()
+    }
+}
+pub fn count(v: &Value) -> String {
+    let Some(n) = v.as_u64() else {
+        return v.as_f64().map(|x| x.to_string()).unwrap_or("—".into());
+    };
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',')
+        }
+        out.push(c)
+    }
+    out
+}
+pub fn short(v: &Value) -> String {
+    let n = num(v);
+    for (factor, suffix) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
+        if n >= factor {
+            return format!("{:.2}{suffix}", n / factor);
+        }
+    }
+    count(v)
+}
+pub fn percent(v: &Value) -> String {
+    v.as_f64().map(|x| format!("{x:.1}%")).unwrap_or("—".into())
+}
+pub fn money(v: &Value) -> String {
+    v.as_f64()
+        .map(|x| {
+            if x.abs() >= 100.0 {
+                format!("${x:.2}")
+            } else {
+                format!("${x:.4}")
+            }
+        })
+        .unwrap_or("—".into())
+}
+pub fn display(v: &Value) -> String {
+    for k in ["title", "display_name", "model", "key"] {
+        if !txt(&v[k]).is_empty() {
+            return txt(&v[k]).into();
+        }
+    }
+    "—".into()
+}
+pub fn missing(row: &Value, key: &str) -> bool {
+    if row[key].is_null() {
+        return true;
+    }
+    match key {
+        "api_usd_known" => num(&row["unknown_price_calls"]) > 0. && num(&row["priced_calls"]) == 0.,
+        "fast_surcharge_usd" => num(&row["unknown_fast_price_calls"]) > 0. && num(&row[key]) == 0.,
+        _ => row[key].is_null(),
+    }
+}
+pub fn price_label(row: &Value, key: &str, unknown: &str) -> String {
+    if missing(row, key) {
+        return unknown.into();
+    }
+    let unpriced = if key == "fast_surcharge_usd" {
+        "unknown_fast_price_calls"
+    } else {
+        "unknown_price_calls"
+    };
+    let label = money(&row[key]);
+    if num(&row[unpriced]) > 0. {
+        format!("{label} + {unknown}")
+    } else {
+        label
+    }
+}
+pub fn price_input(fields: [String; 5]) -> Result<Value> {
+    let mut value = json!({});
+    for (i, key) in [
+        "input",
+        "cached_input",
+        "cache_write",
+        "output",
+        "api_fast_multiplier",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = fields[i].trim();
+        if matches!(i, 2 | 4) && input.is_empty() {
+            value[key] = Value::Null;
+            continue;
+        }
+        let parsed = input
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.);
+        ensure!(parsed.is_some(), "{key} ≥ 0");
+        // The shared pricing service stores decimal text. Keep the user's precision.
+        value[key] = json!(input);
+    }
+    Ok(value)
+}

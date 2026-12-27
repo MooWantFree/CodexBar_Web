@@ -246,14 +246,7 @@ fn run(
                 .get("proxy_url")
                 .filter(|v| v.is_null() || v.is_string())
                 .ok_or_else(|| anyhow!(INVALID))?;
-            let proxy = quota::validate_proxy_url(raw.as_str())?;
-            db::set_metadata(
-                &c,
-                "settings.proxy_url",
-                proxy.as_deref().unwrap_or_default(),
-            )
-            .map_err(|_| anyhow!("503:保存代理设置失败，请稍后重试。"))?;
-            json!({"proxy_url":proxy})
+            s.set_proxy(&c, raw.as_str())?
         }
         ("PUT", "/api/settings") => s.set_home(
             &c,
@@ -299,10 +292,11 @@ fn run(
         ("PUT" | "DELETE", p)
             if p.starts_with("/api/pricing/models/") && p.ends_with("/override") =>
         {
-            let _lock = s.prices.lock().unwrap();
-            let result = report::handle(&mut c, tz, method, path, q, body)?;
-            s.warm.notify_one();
-            result
+            let model = p
+                .strip_prefix("/api/pricing/models/")
+                .and_then(|v| v.strip_suffix("/override"))
+                .ok_or_else(|| anyhow!(INVALID))?;
+            s.change_price(&mut c, model, (method == "PUT").then_some(body))?
         }
         (
             "GET",
@@ -374,42 +368,8 @@ fn samples(c: &Connection, key: &str, q: &Query) -> Result<Value> {
 }
 
 fn export(range: &Range, grain: &str, summary: &Value) -> Result<Response> {
-    const COLUMNS:&str="date,calls,standard_calls,fast_calls,unknown_tier_calls,input_tokens,uncached_input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,api_usd_known,standard_api_usd_known,fast_surcharge_usd,unknown_fast_price_calls,credits_known,tier_coverage_percent,unknown_price_calls,inferred_price_calls,price_mode";
-    let mut csv = format!("\u{feff}{COLUMNS}\r\n");
-    for row in summary[grain]
-        .as_array()
-        .ok_or_else(|| anyhow!("Missing report rows"))?
-    {
-        for (i, field) in COLUMNS.split(',').enumerate() {
-            if i > 0 {
-                csv.push(',')
-            }
-            if field == "price_mode" {
-                csv.push_str(&range.price_mode);
-                continue;
-            }
-            let value = &row[if field == "date" { "key" } else { field }];
-            match value {
-                Value::Null => {}
-                Value::String(s) if s.contains([',', '\r', '\n', '"']) => {
-                    csv.push('"');
-                    csv.push_str(&s.replace('"', "\"\""));
-                    csv.push('"');
-                }
-                Value::String(s) => csv.push_str(s),
-                _ => csv.push_str(&value.to_string()),
-            }
-        }
-        csv.push_str("\r\n")
-    }
-    let file = format!(
-        "attachment; filename=\"codex-token-report-{}-{}-{}-{}-{}-{grain}.csv\"",
-        range.start.as_deref().unwrap_or("all"),
-        range.start_time.replace(':', ""),
-        range.end.as_deref().unwrap_or("all"),
-        range.end_time.replace(':', ""),
-        range.price_mode
-    );
+    let (name, csv) = crate::csv::export(range, grain, summary)?;
+    let file = format!("attachment; filename=\"{name}\"");
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),

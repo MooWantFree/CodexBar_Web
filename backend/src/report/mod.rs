@@ -165,30 +165,65 @@ pub fn handle(
         return refresh(c, tz, true);
     }
     ensure!(method == "GET", "405:请求方法不受支持");
-    if path == "/api/pricing" {
+    let operation = match path {
+        "/api/pricing" => Report::Prices,
+        "/api/summary" => Report::Summary,
+        "/api/projects" => Report::Projects,
+        "/api/projects/daily" => Report::Project,
+        "/api/sessions" => Report::Sessions,
+        "/api/sessions/detail" => Report::Session,
+        _ => bail!("404:未知接口"),
+    };
+    query_report(c, tz, operation, query)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    Summary,
+    Projects,
+    Project,
+    Sessions,
+    Session,
+    Prices,
+}
+
+pub fn set_override(c: &mut Connection, name: &str, prices: Option<&Value>) -> Result<Value> {
+    match prices {
+        Some(body) => store::change(c, "PUT", name, body),
+        None => store::change(c, "DELETE", name, &Value::Null),
+    }
+}
+
+pub fn query_report(
+    c: &mut Connection,
+    tz: &str,
+    operation: Report,
+    query: &HashMap<String, String>,
+) -> Result<Value> {
+    if operation == Report::Prices {
         return Ok(store::Catalog::load(c)?.state());
     }
     let range = Range::parse(query, tz)?;
     let zone = tz.parse().context("Invalid timezone")?;
     let catalog = store::prepare(c, true)?;
-    let mut result = match path {
-        "/api/summary" => {
+    let mut result = match operation {
+        Report::Summary => {
             let mut out = summary::summary(c, &catalog, &range, zone)?;
             out["storage"] = storage_stats(c)?;
             out["last_scan"] = cached(c, "last_scan")?;
             out
         }
-        "/api/projects" => summary::projects(c, &catalog, &range)?,
-        "/api/projects/daily" => {
+        Report::Projects => summary::projects(c, &catalog, &range)?,
+        Report::Project => {
             let key = query
                 .get("project")
                 .filter(|s| !s.is_empty())
                 .context("400:请求参数无效")?;
             summary::project_daily(c, &catalog, &range, zone, key)?
         }
-        "/api/sessions" => sessions::list(c, &catalog, &range)?,
-        "/api/sessions/detail" => sessions::detail(c, &catalog, &range, zone, query)?,
-        _ => bail!("404:未知接口"),
+        Report::Sessions => sessions::list(c, &catalog, &range)?,
+        Report::Session => sessions::detail(c, &catalog, &range, zone, query)?,
+        Report::Prices => unreachable!(),
     };
     result["range"] = range.public();
     Ok(result)

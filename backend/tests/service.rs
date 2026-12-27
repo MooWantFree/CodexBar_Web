@@ -1,3 +1,5 @@
+#![cfg(feature = "web")]
+
 use axum::{
     body::{to_bytes, Body},
     extract::ConnectInfo,
@@ -79,6 +81,68 @@ async fn json_req(s: &State, method: &str, path: &str, data: Value) -> Value {
     let (status, body) = request(s, method, path, data).await;
     assert_eq!(status, 200, "{path} {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn native_reports_match_web_and_export_the_same_bytes() {
+    use codex_report::{
+        csv,
+        report::{query_report, Report},
+    };
+    let (_root, s) = app(false);
+    append(&s.home().join("sessions/test.jsonl"), 34);
+    s.run_scan(true, None, None).unwrap();
+    let mut conn = s.connection().unwrap();
+    for mode in ["current", "snapshot"] {
+        let params = format!("start=2026-12-01&end=2026-12-01&price_mode={mode}");
+        let query = serde_urlencoded::from_str(&params).unwrap();
+        for (endpoint, op) in [
+            ("summary", Report::Summary),
+            ("projects", Report::Projects),
+            ("sessions", Report::Sessions),
+            ("pricing", Report::Prices),
+        ] {
+            let native = query_report(&mut conn, &s.config.timezone, op, &query).unwrap();
+            let web = json_req(&s, "GET", &format!("/api/{endpoint}?{params}"), Value::Null).await;
+            if op == Report::Summary {
+                for field in ["total", "daily", "hourly", "models", "range"] {
+                    assert_eq!(native[field], web[field], "{field}");
+                }
+                assert_eq!(native["total"]["input_tokens"], 34);
+                let range = Range::parse(&query, &s.config.timezone).unwrap();
+                for grain in ["hourly", "daily"] {
+                    let (_, file) = csv::export(&range, grain, &native).unwrap();
+                    let (code, response) = request(
+                        &s,
+                        "GET",
+                        &format!("/api/export.csv?{params}&grain={grain}"),
+                        Value::Null,
+                    )
+                    .await;
+                    assert_eq!(code, 200);
+                    assert_eq!(file, response);
+                }
+            } else {
+                assert_eq!(native, web, "{endpoint}");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_instance_wakes_existing_window_and_respects_web_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let active = instance::Instance::acquire_gui(data).unwrap().unwrap();
+    active.publish_gui().unwrap();
+    assert!(instance::Instance::acquire_gui(data).unwrap().is_none());
+    assert!(data.join(".gui-activate").is_file());
+    drop(active);
+    let web = instance::Instance::acquire(data, false).unwrap().unwrap();
+    web.publish("http://127.0.0.1:8765").unwrap();
+    assert!(instance::Instance::acquire_gui(data).is_err());
+    drop(web);
+    assert!(instance::Instance::acquire_gui(data).unwrap().is_some());
 }
 
 #[tokio::test]

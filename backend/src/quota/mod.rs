@@ -497,19 +497,22 @@ impl QuotaService {
         query: &HashMap<String, String>,
         requested: Instant,
     ) -> Result<Value> {
-        self.prepare(c, method, path, query, requested)?.finish(c)
+        self.prepare(c, QuotaRequest::parse(method, path)?, query, requested)?
+            .finish(c)
     }
 
     fn prepare(
         &mut self,
         c: &mut Connection,
-        method: &str,
-        path: &str,
+        operation: QuotaRequest,
         query: &HashMap<String, String>,
         requested: Instant,
     ) -> Result<Pending> {
-        let include = path.starts_with("/api/quota/value") && flag(query, "include_credits")?;
-        let body = self.body(c, method, path, query, requested)?;
+        let include = matches!(
+            operation,
+            QuotaRequest::Value | QuotaRequest::History | QuotaRequest::Readings(_)
+        ) && flag(query, "include_credits")?;
+        let body = self.body(c, operation, query, requested)?;
         let analysis = self
             .history_key
             .as_ref()
@@ -521,8 +524,7 @@ impl QuotaService {
     fn body(
         &mut self,
         c: &mut Connection,
-        method: &str,
-        path: &str,
+        operation: QuotaRequest,
         query: &HashMap<String, String>,
         requested: Instant,
     ) -> Result<Value> {
@@ -533,13 +535,13 @@ impl QuotaService {
                 .get(key)
                 .map_or(Ok(default), |v| v.parse::<i64>().map_err(|_| invalid()))
         };
-        match (method, path) {
-            ("GET", "/api/quota") | ("POST", "/api/quota/refresh") => {
+        match operation {
+            QuotaRequest::Account { refresh } => {
                 return self
-                    .read(c, method == "POST", requested)
+                    .read(c, refresh, requested)
                     .map_err(|_| anyhow!("503:读取额度失败，请稍后重试。"))
             }
-            ("GET", "/api/quota/usage") => {
+            QuotaRequest::Usage => {
                 let through = query
                     .get("through")
                     .map(|s| through_stamp(s).ok_or_else(invalid))
@@ -548,15 +550,14 @@ impl QuotaService {
                     .usage(c, through)
                     .map_err(|_| anyhow!("503:额度读数历史读取失败，请稍后重试。"));
             }
-            ("GET", _) => {}
-            _ => bail!("405:Method Not Allowed"),
+            _ => {}
         }
         let mode = query.get("price_mode").map_or("snapshot", String::as_str);
         ensure!(matches!(mode, "snapshot" | "current"), "400:请求参数无效");
-        if path == "/api/quota/value" {
+        if operation == QuotaRequest::Value {
             return self.dollars(c, mode).map_err(history_error);
         }
-        let mut report = if path == "/api/quota/value/history" {
+        let mut report = if operation == QuotaRequest::History {
             let offset = integer("offset", 0)?;
             let limit = integer("limit", 20)?;
             let include_current = flag(query, "include_current")?;
@@ -587,8 +588,7 @@ impl QuotaService {
                 },
             )
             .map_err(history_error)?
-        } else if let Some(id) = path.strip_prefix("/api/quota/value/history/") {
-            let id = id.parse::<i64>().map_err(|_| invalid())?;
+        } else if let QuotaRequest::Readings(id) = operation {
             let missing = || anyhow!("404:当前账号没有此周期的历史记录。");
             let key = self
                 .history_key
@@ -632,6 +632,34 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaRequest {
+    Account { refresh: bool },
+    Usage,
+    Value,
+    History,
+    Readings(i64),
+}
+
+impl QuotaRequest {
+    fn parse(method: &str, path: &str) -> Result<Self> {
+        Ok(match (method, path) {
+            ("GET", "/api/quota") => Self::Account { refresh: false },
+            ("POST", "/api/quota/refresh") => Self::Account { refresh: true },
+            ("GET", "/api/quota/usage") => Self::Usage,
+            ("GET", "/api/quota/value") => Self::Value,
+            ("GET", "/api/quota/value/history") => Self::History,
+            ("GET", path) => Self::Readings(
+                path.strip_prefix("/api/quota/value/history/")
+                    .ok_or_else(|| anyhow!("404:Not Found"))?
+                    .parse()
+                    .map_err(|_| anyhow!("400:请求参数无效"))?,
+            ),
+            _ => bail!("405:Method Not Allowed"),
+        })
+    }
+}
+
 /// Capture the account, reading and credit index together. Release the RPC lock
 /// before fitting credits so unrelated live quota and dollar requests can proceed.
 pub fn handle_locked(
@@ -642,10 +670,26 @@ pub fn handle_locked(
     query: &HashMap<String, String>,
     requested: Instant,
 ) -> Result<Value> {
+    query_quota(
+        service,
+        c,
+        QuotaRequest::parse(method, path)?,
+        query,
+        requested,
+    )
+}
+
+pub fn query_quota(
+    service: &Mutex<QuotaService>,
+    c: &mut Connection,
+    operation: QuotaRequest,
+    query: &HashMap<String, String>,
+    requested: Instant,
+) -> Result<Value> {
     let pending = service
         .lock()
         .map_err(|_| anyhow!("503:读取额度失败，请稍后重试。"))?
-        .prepare(c, method, path, query, requested)?;
+        .prepare(c, operation, query, requested)?;
     pending.finish(c)
 }
 

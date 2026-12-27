@@ -1,5 +1,8 @@
 use std::{env, fmt::Write, fs, path::PathBuf};
 fn main() {
+    if env::var_os("CARGO_FEATURE_WEB").is_none() {
+        return;
+    }
     let base = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../src/codex_token_report/static/webui");
     println!("cargo:rerun-if-changed={}", base.display());

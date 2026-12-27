@@ -86,6 +86,29 @@ impl Service {
         self.home.send_replace(path.clone());
         Ok(json!({"codex_home":path,"codex_home_exists":true,"ui_config":self.ui_config(c)?}))
     }
+    pub fn set_proxy(&self, c: &Connection, raw: Option<&str>) -> Result<Value> {
+        let proxy = crate::quota::validate_proxy_url(raw)?;
+        db::set_metadata(
+            c,
+            "settings.proxy_url",
+            proxy.as_deref().unwrap_or_default(),
+        )
+        .map_err(|_| anyhow::anyhow!("503:保存代理设置失败，请稍后重试。"))?;
+        Ok(json!({"proxy_url":proxy}))
+    }
+
+    pub fn change_price(
+        &self,
+        c: &mut Connection,
+        model: &str,
+        prices: Option<&Value>,
+    ) -> Result<Value> {
+        let _lock = self.prices.lock().unwrap();
+        let result = report::set_override(c, model, prices)?;
+        self.warm.notify_one();
+        Ok(result)
+    }
+
     pub fn ui_config(&self, c: &Connection) -> Result<Value> {
         let tz: chrono_tz::Tz = self.config.timezone.parse()?;
         let today = Utc::now().with_timezone(&tz).date_naive().to_string();

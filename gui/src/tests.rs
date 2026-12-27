@@ -1,0 +1,174 @@
+use crate::{locale::Labels, model::*};
+use chrono::{DateTime, Utc};
+use chrono_tz::{America::New_York, Asia::Taipei};
+use codex_report::range::Range;
+use serde_json::json;
+
+#[test]
+fn old_selection_cannot_overwrite_newer_results() {
+    let mut results = Results::default();
+    let slow = results.start(Slot::Session);
+    let account = results.start(Slot::Account);
+    let current = results.start(Slot::Session);
+    assert!(!results.accept(Slot::Session, slow));
+    assert!(results.pending(Slot::Session));
+    assert!(results.accept(Slot::Session, current));
+    results.store(Slot::Session, json!("new"));
+    assert!(results.accept(Slot::Account, account));
+    assert!(!results.accept(Slot::Session, slow));
+    assert_eq!(results.get(Slot::Session), "new");
+    let pending = results.start(Slot::Session);
+    results.invalidate(Slot::Session);
+    assert!(!results.accept(Slot::Session, pending));
+    assert!(results.get(Slot::Session).is_null());
+}
+
+#[test]
+fn two_reset_markers_keep_microseconds_and_use_an_exclusive_end() {
+    let mut period = Period::default();
+    let start = stamp(&json!("2024-01-01T16:45:29.123456Z")).unwrap();
+    let end = stamp(&json!(1704732329.765432)).unwrap();
+    period.between(end, start, Taipei);
+    assert_eq!(period.start, "2024-01-02 00:45");
+    period.validate(Taipei).unwrap();
+    let query = Range::parse(&period.params(), Taipei.name()).unwrap();
+    let instant = |s: Option<String>| s.unwrap().parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(instant(query.start_at), start);
+    assert_eq!(instant(query.end_before), end);
+    assert_eq!(end.timestamp_subsec_micros(), 765432);
+    period.between(start, start, Taipei);
+    assert!(period.validate(Taipei).is_err());
+}
+
+#[test]
+fn shortcuts_follow_calendar_days_even_across_dst_and_drop_exact_filter() {
+    let day = "2024-03-10".parse().unwrap();
+    let mut period = Period {
+        current: true,
+        hourly: true,
+        exact: Some(["a".into(), "b".into()]),
+        ..Period::default()
+    };
+    period.shortcut(7, day, None);
+    assert!(period.exact.is_none());
+    assert_eq!(period.grain(), "hourly");
+    let parsed = Range::parse(&period.params(), New_York.name()).unwrap();
+    assert_eq!(parsed.price_mode, "current");
+    assert_eq!(
+        parsed.start_at.as_deref(),
+        Some("2024-03-04T05:00:00+00:00")
+    );
+    assert_eq!(
+        parsed.end_before.as_deref(),
+        Some("2024-03-11T04:00:00+00:00")
+    );
+    period.start = "2024-03-10 02:30".into();
+    assert!(period.validate(New_York).is_err());
+    period.shortcut(0, day, Some("2022-06-01".parse().unwrap()));
+    assert_eq!(period.start, "2022-06-01 00:00");
+}
+
+#[test]
+fn price_editor_keeps_zero_and_distinguishes_blank_optional_fields() {
+    let fields = |a: &str, b: &str, c: &str, d: &str, e: &str| [a, b, c, d, e].map(String::from);
+    let saved = price_input(fields(" 0 ", "2.5", "", "4", "")).unwrap();
+    assert_eq!(
+        saved,
+        json!({"input":"0","cached_input":"2.5","cache_write":null,"output":"4","api_fast_multiplier":null})
+    );
+    for bad in ["", "-1", "NaN", "inf", "free"] {
+        assert!(price_input(fields(bad, "0", "", "1", "")).is_err());
+    }
+    assert!(price_input(fields("0", "1", "", "2", "-2")).is_err());
+}
+
+#[test]
+fn distinguishes_real_zero_unknown_and_partial_cost() {
+    let key = "api_usd_known";
+    let mut row = json!({"api_usd_known":0,"priced_calls":1,"unknown_price_calls":0});
+    assert_eq!(price_label(&row, key, "unknown"), "$0.0000");
+    row["unknown_price_calls"] = json!(2);
+    assert_eq!(price_label(&row, key, "unknown"), "$0.0000 + unknown");
+    row["priced_calls"] = json!(0);
+    assert_eq!(price_label(&row, key, "unknown"), "unknown");
+    assert_eq!(count(&json!(123456789)), "123,456,789");
+    assert_eq!(count(&json!(null)), "—");
+}
+
+#[test]
+fn localized_labels_cover_navigation_and_injected_values() {
+    for lang in ["zh-CN", "ja-JP", "en-US"] {
+        let l = Labels::new(lang);
+        for p in Page::ALL {
+            assert_ne!(l.get(p.label()), p.label());
+        }
+        let cost = l.fill("standardRateFallback", &[("count", "3".into())]);
+        assert!(cost.contains('3') && !cost.contains("{{"), "{cost}");
+        assert!(
+            !l.window_name(&json!({"window_minutes":300.0}))
+                .contains("{{")
+        );
+    }
+}
+
+#[test]
+fn missing_preferences_default_and_invalid_pages_are_rejected() {
+    let p: Preferences = serde_json::from_str(r#"{"lang":"zh","range":{"days":30}}"#).unwrap();
+    assert!(p.widths.is_empty());
+    assert_eq!(p.range.days, Some(30));
+    assert!(!p.range.hourly);
+    assert_eq!(p.page, Page::Overview);
+    assert!(serde_json::from_str::<Preferences>(r#"{"page":"absent"}"#).is_err());
+}
+
+#[test]
+fn desktop_jobs_work_with_an_isolated_sqlite_database() -> anyhow::Result<()> {
+    use codex_report::{config::Config, quota::QuotaRequest, report::Report, service};
+    use std::{fs, time::Instant};
+    let dir = tempfile::tempdir()?;
+    let cfg = Config {
+        data: dir.path().join("data"),
+        home: dir.path().join("codex"),
+        offline: true,
+        timezone: "Asia/Taipei".into(),
+        scan_minutes: 0,
+        explicit_home: false,
+    };
+    fs::create_dir_all(cfg.home.join("sessions"))?;
+    let row = json!({"timestamp":"2024-02-11T00:00:00Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":120,"output_tokens":17}}});
+    fs::write(cfg.home.join("sessions/sample.jsonl"), format!("{row}\n"))?;
+    let (cfg, _db) = service::initialize(cfg)?;
+    let service = service::Service::new(cfg);
+    let run = |job: Job| job.run(service.clone(), Instant::now());
+    run(Job::Scan { quota: false })?;
+    assert_eq!(run(Job::Config)?["minimumDate"], "2024-02-11");
+    let summary = run(Job::Report(Report::Summary, Params::new()))?;
+    assert_eq!(summary["total"]["input_tokens"], 120);
+    assert_eq!(summary["total"]["output_tokens"], 17);
+    let q = run(Job::Quota(
+        QuotaRequest::Account { refresh: false },
+        Params::new(),
+    ))?;
+    assert_ne!(q["status"], "ready");
+    assert!(run(Job::Proxy("http://host:0/path".into())).is_err());
+    run(Job::Proxy("127.0.0.1:8050".into()))?;
+    assert_eq!(run(Job::Config)?["proxy_url"], "http://127.0.0.1:8050");
+    run(Job::Proxy(String::new()))?;
+    let model = "gpt-5.4";
+    let price = price_input(["0", "1.2", "", "2", "3"].map(String::from))?;
+    let has_override = || -> anyhow::Result<bool> {
+        let catalog = run(Job::Report(Report::Prices, Params::new()))?;
+        Ok(rows(&catalog, "models")
+            .iter()
+            .any(|m| m["model"] == model && !m["override"].is_null()))
+    };
+    run(Job::Override(model.into(), Some(price)))?;
+    assert!(has_override()?);
+    run(Job::Override(model.into(), None))?;
+    assert!(!has_override()?);
+    let next = dir.path().join("other");
+    fs::create_dir_all(next.join("sessions"))?;
+    run(Job::Home(next.to_string_lossy().into()))?;
+    assert!(service.home().ends_with("other"));
+    Ok(())
+}

@@ -1,5 +1,6 @@
 .data/
 /backend/target/
+/gui/target/
 .pytest_cache/
 .ruff_cache/
 .venv/

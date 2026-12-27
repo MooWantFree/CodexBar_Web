@@ -89,17 +89,30 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
 
 impl Config {
     pub fn from_options(opts: &Options) -> Result<Self> {
+        Self::resolve(
+            opts.codex_home.clone(),
+            opts.data_dir.clone(),
+            opts.timezone.clone(),
+            opts.scan_interval_minutes,
+            opts.offline,
+        )
+    }
+
+    pub fn resolve(
+        codex_home: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        timezone: String,
+        scan_minutes: u32,
+        offline: bool,
+    ) -> Result<Self> {
         let user = dirs::home_dir().ok_or_else(|| anyhow!("无法确定用户主目录"))?;
-        let data = opts
-            .data_dir
-            .clone()
+        let data = data_dir
             .or_else(|| {
                 std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("CodexTokenReport"))
             })
             .unwrap_or_else(|| user.join(".local/share/codex-token-report"));
-        let home = opts
-            .codex_home
-            .clone()
+        let explicit_home = codex_home.is_some();
+        let home = codex_home
             .or_else(|| {
                 std::env::var_os("CODEX_HOME")
                     .filter(|v| !v.is_empty())
@@ -107,17 +120,17 @@ impl Config {
             })
             .unwrap_or_else(|| user.join(".codex"));
         ensure!(
-            opts.timezone.parse::<chrono_tz::Tz>().is_ok(),
+            timezone.parse::<chrono_tz::Tz>().is_ok(),
             "无法识别时区 {}",
-            opts.timezone
+            timezone
         );
         Ok(Self {
             home: absolute(&home)?,
             data: absolute(&data)?,
-            timezone: opts.timezone.clone(),
-            scan_minutes: opts.scan_interval_minutes,
-            offline: opts.offline,
-            explicit_home: opts.codex_home.is_some(),
+            timezone,
+            scan_minutes,
+            offline,
+            explicit_home,
         })
     }
     pub fn database(&self) -> PathBuf {

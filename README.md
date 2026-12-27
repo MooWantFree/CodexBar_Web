@@ -1,15 +1,26 @@
 # Codex Token Report
 
-Windows 版本的 CodexBar 总是统计不了当日用量, 于是纯 Vibe Coding 做了一个 Web 版本.
+只读扫描本机 Codex 日志，在桌面查看 Token 用量、成本估算、项目与会话统计、账号额度和重置历史。统计保存在本地，源日志清理后仍可查看已采集的记录。部分计算参考 [CodexBar](https://github.com/steipete/CodexBar)。
 
-部分计算参考 [CodexBar](https://github.com/steipete/CodexBar).
+## 原生桌面版
 
-只读扫描本机 Codex 日志, 在浏览器查看 Token 用量、成本估算、项目与会话统计、账号额度和重置历史.
-统计保存在本地, 源日志清理后仍可查看已采集的记录.
+`feat/native-gui` 使用 GPUI Kit 绘制窗口，直接调用 Rust 后端。运行时无需浏览器、WebView 或本地 HTTP 服务。首次使用前，请先退出共用数据目录的旧托盘或网页服务。
+
+安装 Rustup 和平台编译工具后，在仓库根目录运行以下命令。`gui` 目录单独指定 Rust 1.101.0。
+
+```powershell
+cd gui
+cargo build --release --locked
+./target/release/codex-report-gui.exe
+```
+
+macOS 和 Linux 使用 `./target/release/codex-report-gui`。Windows 和 macOS 默认在关闭窗口后保留托盘，使用 `--no-tray` 可随最后一个窗口退出。Linux 默认随窗口退出。可用 `--offline` 停止在线价格刷新和实时额度查询。
+
+桌面端沿用原有 SQLite 数据库和日志目录设置。独立试用、快捷面板、平台依赖与测试步骤见[桌面版说明](gui/README.md)。以下保留 Web 版说明，供迁移时对照。
 
 Windows 本机实测，优化 SQLite 写入后，首次导入 2.20 GB 日志的中位耗时从 10.23 秒降至 5.37 秒。进一步并行遍历目录后，在约 16 万条用量的历史库副本上，追加 1 条记录的手动扫描请求从 120 毫秒降至 64 毫秒。详见[性能对照和复现命令](docs/details.md#扫描性能对照)。
 
-## 安装与启动
+## Web 版安装与启动
 
 后端使用 Rust，原来的 React 界面随程序一起打包。运行编译好的程序无需 Python、Node.js 或独立的 SQLite 服务。
 从源码构建需要 Rust 1.91+ 和对应平台的编译工具链。在仓库根目录运行下面的命令。
