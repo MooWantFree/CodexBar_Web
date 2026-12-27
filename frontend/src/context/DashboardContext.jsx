@@ -1,7 +1,7 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {useSearchParams} from 'react-router-dom';
 import {useMutation, useQuery, useQueryClient} from '@tanstack/react-query';
-import {UsageRevisionContext} from '../components/ServiceConnectionGuard';
+import {PricingRevisionContext, UsageRevisionContext} from '../components/ServiceConnectionGuard';
 import {apiGet, apiPost, apiPut} from '../lib/api';
 import {readRange, rangeQuery} from '../lib/range';
 
@@ -29,6 +29,8 @@ export function DashboardProvider({config, children}) {
   const [params, setParams] = useSearchParams();
   const client = useQueryClient();
   const usageRevision = useContext(UsageRevisionContext);
+  const pricingRevision = useContext(PricingRevisionContext);
+  const lastPricingRevision = useRef(pricingRevision);
   const lastUsageRevision = useRef(usageRevision);
   const manualScanRevision = useRef(null);
   const range = useMemo(() => readRange(params, activeConfig), [params, activeConfig]);
@@ -55,7 +57,7 @@ export function DashboardProvider({config, children}) {
   });
   const scanMutation = useMutation({
     onMutate: () => client.cancelQueries({predicate: query => query.queryKey[0] !== 'quota'}),
-    mutationFn: () => apiPost('/api/scan'),
+    mutationFn: () => apiPost('/api/scan', {background_prices: true}),
     onError: () => { void client.invalidateQueries({predicate: query => query.state.data === undefined && query.queryKey[0] !== 'quota'}); },
     onSuccess: result => {
       manualScanRevision.current = result?.finished_at ?? null;
@@ -96,6 +98,9 @@ export function DashboardProvider({config, children}) {
     refetchOnWindowFocus: true,
   });
   useEffect(() => {
+    // A manual scan invalidates its reports after receiving the response.
+    // Hold push notifications until then to avoid fetching those reports twice.
+    if (scanMutation.isPending) return;
     if (!usageRevision || lastUsageRevision.current === usageRevision) return;
     lastUsageRevision.current = usageRevision;
     if (manualScanRevision.current === usageRevision) return;
@@ -112,7 +117,13 @@ export function DashboardProvider({config, children}) {
       }
     });
     return () => { current = false; };
-  }, [client, usageRevision]);
+  }, [client, usageRevision, scanMutation.isPending]);
+  useEffect(() => {
+    if (scanMutation.isPending || !pricingRevision || pricingRevision === lastPricingRevision.current) return;
+    lastPricingRevision.current = pricingRevision;
+    // Only an actual background catalog update needs another read.
+    void client.invalidateQueries({predicate: query => query.queryKey[0] !== 'quota'});
+  }, [client, pricingRevision, scanMutation.isPending]);
   // A later automatic read can recover from a failed manual refresh.
   const quotaError = quotaQuery.error || (quotaMutation.error && quotaMutation.submittedAt >= quotaQuery.dataUpdatedAt ? quotaMutation.error : null);
   const quota = useMemo(() => offlineQuota(quotaQuery.data, quotaError), [quotaQuery.data, quotaError]);

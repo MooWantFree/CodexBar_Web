@@ -1,7 +1,7 @@
-import {StrictMode} from 'react';
+import {StrictMode, useContext} from 'react';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
-import ServiceConnectionGuard from '../components/ServiceConnectionGuard';
+import ServiceConnectionGuard, {UsageRevisionContext} from '../components/ServiceConnectionGuard';
 import {setLanguagePreference} from '../lib/i18n';
 
 const healthy = () => ({ok: true, json: async () => ({status: 'ok'})});
@@ -28,6 +28,27 @@ afterEach(() => {
 });
 
 describe('backend heartbeat', () => {
+  it('receives live scans immediately and ignores a stale heartbeat', async () => {
+    let stream;
+    let finish;
+    vi.stubGlobal('EventSource', class {
+      constructor(url) { this.url = url; stream = this; }
+      close = vi.fn();
+    });
+    const health = {ok: true, json: async () => ({status: 'ok', usage_push: true, usage_revision: 'one'})};
+    fetch.mockResolvedValueOnce(health).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    function Revision() { return <output>{useContext(UsageRevisionContext)}</output>; }
+    const view = render(<ServiceConnectionGuard><Revision /></ServiceConnectionGuard>);
+    await advance(0);
+    expect(stream.url).toBe('/api/usage-events');
+    await advance(3000);
+    act(() => stream.onmessage({data: 'two'}));
+    expect(screen.getByText('two')).toBeTruthy();
+    await act(async () => finish(health));
+    expect(screen.getByText('two')).toBeTruthy();
+    view.unmount();
+    expect(stream.close).toHaveBeenCalledOnce();
+  });
   it('checks health without caching and ignores an isolated failure', async () => {
     fetch.mockResolvedValueOnce(healthy()).mockRejectedValueOnce(new Error('Offline'));
     render(<ServiceConnectionGuard><button>Page action</button></ServiceConnectionGuard>);

@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from . import launcher
+
+if __name__ == "__main__":
+    raise SystemExit(launcher.desktop_main())
+
 import socket
 import threading
 import time
@@ -24,6 +29,12 @@ def _wait_for_port(host: str, port: int, timeout: float = 15.0) -> None:
 
 
 def main() -> None:
+    if launcher.is_console_script("codex-token-report-desktop"):
+        raise SystemExit(launcher.desktop_main())
+    _python_main()
+
+
+def _python_main() -> None:
     settings = Settings.from_env()
     with single_instance(settings) as instance:
         if instance is not None:
@@ -62,7 +73,3 @@ def _run_desktop(settings: Settings, instance: InstanceLock) -> None:
             server.should_exit = True
             # Allow the HTTP grace period and native chooser termination to finish.
             thread.join(timeout=10)
-
-
-if __name__ == "__main__":
-    main()

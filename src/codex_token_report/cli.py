@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from . import launcher
+
+if __name__ == "__main__":
+    raise SystemExit(launcher.main())
+
 import argparse
 import json
 import logging
@@ -52,6 +57,12 @@ def _settings(args: argparse.Namespace) -> Settings:
 
 
 def main() -> None:
+    if launcher.is_console_script("codex-token-report"):
+        raise SystemExit(launcher.main())
+    _python_main()
+
+
+def _python_main() -> None:
     args = _parser().parse_args()
     settings = _settings(args)
     if args.scan_only:
@@ -102,7 +113,3 @@ def _run_web(settings: Settings, instance: InstanceLock, *, open_browser: bool) 
         finally:
             finished.set()
             opener.join()
-
-
-if __name__ == "__main__":
-    main()

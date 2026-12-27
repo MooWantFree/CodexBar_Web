@@ -27,8 +27,8 @@ dev = [
 ]
 
 [project.scripts]
-codex-token-report = "codex_token_report.cli:main"
-codex-token-report-desktop = "codex_token_report.desktop:main"
+codex-token-report = "codex_token_report.launcher:main"
+codex-token-report-desktop = "codex_token_report.launcher:desktop_main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

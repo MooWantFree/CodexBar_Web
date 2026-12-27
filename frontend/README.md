@@ -1,8 +1,8 @@
 # WebUI development
 
-The React app lives here. FastAPI serves its production bundle from
-`src/codex_token_report/static/webui`, so normal Python/desktop usage requires no
-Node process. Built assets are committed and included in the Python package.
+The React app lives here. The Rust server embeds the production bundle from
+`src/codex_token_report/static/webui` at compile time. The same committed assets
+are included in the legacy Python package. Neither server requires a Node process.
 
 Use Node.js 20 or newer and npm:
 
@@ -13,9 +13,10 @@ npm test
 npm run build
 ```
 
-Rebuild after editing the frontend. Start the existing Python service at
+Recompile the Rust binary after rebuilding assets for production. For development,
+start the Rust service at
 `http://127.0.0.1:8765`, then use `npm run dev` for React hot reload at
-`http://127.0.0.1:5173`. Vite proxies `/api` to that Python service.
+`http://127.0.0.1:5173`. Vite proxies `/api` to the local service.
 
 - `src/App.jsx`: navigation, route registration, shared application layout.
 - `src/pages`: feature pages and their components.

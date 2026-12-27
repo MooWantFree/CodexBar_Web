@@ -7,23 +7,33 @@ Windows 版本的 CodexBar 总是统计不了当日用量, 于是纯 Vibe Coding
 只读扫描本机 Codex 日志, 在浏览器查看 Token 用量、成本估算、项目与会话统计、账号额度和重置历史.
 统计保存在本地, 源日志清理后仍可查看已采集的记录.
 
+在 Windows 的 2.19 GB 固定日志样本上，Rust 首次导入用时 11.11 秒，原 Python 版用时 101.61 秒。另一次在历史库副本上逐条追加日志的测试中，手动扫描的内部耗时中位数从 833 毫秒降至 108 毫秒。详见[测试条件和复现命令](docs/details.md#扫描性能对照)。
+
 ## 安装与启动
 
-需要 Python 3.12+（`sqlite3` 运行库为 SQLite 3.35+）和 [uv](https://docs.astral.sh/uv/).
-下载或克隆仓库后, 在仓库根目录运行:
+后端使用 Rust，原来的 React 界面随程序一起打包。运行编译好的程序无需 Python、Node.js 或独立的 SQLite 服务。
+从源码构建需要 Rust 1.91+ 和对应平台的编译工具链。在仓库根目录运行下面的命令。
 
-```sh
-uv sync --locked
-uv run codex-token-report --port 8765 --tray
+```powershell
+cargo build --manifest-path backend/Cargo.toml --locked --release --features desktop
+./backend/target/release/codex-token-report.exe --port 8765 --tray
 ```
 
-**所有参数均可选**; 不加参数时以普通网页模式启动并自动打开浏览器.
+macOS 使用不带 `.exe` 后缀的程序。Linux 网页模式省略 `--features desktop` 和 `--tray`，图形环境的编译选项见[托盘说明](docs/details.md#托盘与后台运行)。
+
+**从 Python 版升级**时，先退出旧托盘或网页服务，保留原数据目录。第一次打开已有的统计库时，程序会先在该目录的 `backups/` 下生成并检查 SQLite 备份，再复用 `usage.sqlite3`。请预留一份数据库的磁盘空间。备份或检查失败会中止启动。无需清库或重新导入历史日志。
+
+源码目录里的 `uv run codex-token-report`、`python -m codex_token_report.cli` 和旧托盘快捷方式会调用 Rust 程序。首次找不到程序时会尝试用 Cargo 构建。也可用 `CODEX_TOKEN_REPORT_BIN` 指向自行编译的可执行文件。单独安装的旧式 Python wheel 没有 Rust 源码和程序，未指定可执行文件时仍使用 Python。
+
+**所有参数均可选**。不加参数时以普通网页模式启动并自动打开浏览器。
 
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
 | `--host 地址` | `127.0.0.1` | 网页服务监听地址. |
 | `--port 端口` | `8765` | 首选端口; 被占用或禁止绑定时, 从 `20001` 起依次尝试可用端口. |
 | `--tray` | 不启用 | 启用系统托盘 / 菜单栏图标. |
+| `--desktop` | 不启用 | 用系统 WebView 打开独立窗口，需启用 desktop 构建选项。 |
+| `--offline` | 不启用 | 禁用在线价格更新和实时账号 RPC，仍可扫描本机日志、查看已存报表与额度历史。 |
 | `--no-browser` | 不启用 | 启动时不自动打开网页, 仍可手动打开. |
 | `--codex-home 路径` | 已保存的目录; 首次使用为用户主目录下的 `.codex` | 指定 Codex 日志目录. |
 | `--data-dir 路径` | Windows: `$env:LOCALAPPDATA\CodexTokenReport`; macOS / Linux: `~/.local/share/codex-token-report` | 指定统计数据库等应用数据的保存目录. |
@@ -34,8 +44,7 @@ uv run codex-token-report --port 8765 --tray
 
 ## 更新
 
-更新代码后运行 `uv sync --locked`, 再重启程序. 修改前端源码后需重新构建,
-命令见[前端构建与更新](docs/details.md#前端构建与更新).
+退出服务后重新运行上面的 Cargo 构建命令，再启动程序。旧启动命令会复用已有的 release 文件。若修改了 React 源码，先[重新构建前端](docs/details.md#前端构建与更新)，再编译 Rust，以更新内嵌文件。
 
 ## 额度换算
 

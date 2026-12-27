@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import {MemoryRouter, useNavigate, useLocation} from 'react-router-dom';
 import {QueryClient, QueryClientProvider, useQuery} from '@tanstack/react-query';
 import {DashboardProvider, useDashboard} from '../context/DashboardContext';
-import {UsageRevisionContext} from '../components/ServiceConnectionGuard';
+import {PricingRevisionContext, UsageRevisionContext} from '../components/ServiceConnectionGuard';
 import {apiGet} from '../lib/api';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -61,6 +61,37 @@ it('moves failed live refreshes to offline display, then changes account without
   await waitFor(() => expect(JSON.parse(screen.getByTestId('quota').textContent)).toMatchObject({status: 'ready', reset_history_scope: 'account-b', windows: [{remaining_percent: 10}]}));
 });
 describe('scan invalidation', () => {
+  it('fetches once when push arrives before the manual scan response', async () => {
+    let finish;
+    const fetch = vi.fn(path => path === '/api/scan'
+      ? new Promise(resolve => { finish = () => resolve(json({finished_at: 'second'})); })
+      : Promise.resolve(json({status: 'ready', windows: []})));
+    vi.stubGlobal('fetch', fetch);
+    const client = new QueryClient({defaultOptions: {queries: {retry: false}}});
+    const tree = (revision, prices = null) => <QueryClientProvider client={client}><MemoryRouter>
+      <PricingRevisionContext.Provider value={prices}>
+      <UsageRevisionContext.Provider value={revision}><DashboardProvider config={config}>
+        <ReportProbe queryKey={['summary', 'today']} path="/api/summary" />
+      </DashboardProvider></UsageRevisionContext.Provider>
+      </PricingRevisionContext.Provider>
+    </MemoryRouter></QueryClientProvider>;
+    const view = render(tree('first'));
+    await waitFor(() => expect(screen.getByTestId('report-pending').textContent).toBe('false'));
+    await userEvent.click(screen.getByText('Scan'));
+    await waitFor(() => expect(finish).toBeDefined());
+    view.rerender(tree('second'));
+    const reads = () => fetch.mock.calls.filter(([path]) => path === '/api/summary');
+    expect(reads()).toHaveLength(1);
+    finish();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(reads()).toHaveLength(2);
+    const [, options] = fetch.mock.calls.find(([path]) => path === '/api/scan');
+    expect(JSON.parse(options.body)).toEqual({background_prices: true});
+    view.rerender(tree('second', 'new prices'));
+    await waitFor(() => expect(reads()).toHaveLength(3));
+    view.rerender(tree('second', 'new prices'));
+    expect(reads()).toHaveLength(3);
+  });
   it('reloads the open usage report when a new scan revision arrives', async () => {
     let calls = 3;
     let finishReport;

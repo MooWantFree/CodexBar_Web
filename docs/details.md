@@ -60,11 +60,11 @@ trace 不存在、暂时不可读或已被清理时仍使用已保存证据. 设
 
 ## 托盘与后台运行
 
-在仓库根目录运行:
+在仓库根目录编译并运行。以下命令适用于 Windows 和 macOS，在 Windows 上也可以写出 `.exe` 后缀。
 
 ```sh
-uv sync --locked
-uv run codex-token-report --tray
+cargo build --manifest-path backend/Cargo.toml --release --locked --features desktop
+./backend/target/release/codex-token-report --tray
 ```
 
 默认打开 `http://127.0.0.1:8765`. 加上 `--port 18765` 可指定首选端口;
@@ -74,44 +74,36 @@ uv run codex-token-report --tray
 加上 `--no-browser` 可仅启动服务与托盘, 启动时不打开网页:
 
 ```sh
-uv run codex-token-report --tray --no-browser
+./backend/target/release/codex-token-report --tray --no-browser
 ```
 
 托盘菜单提供“打开网页”“重启”和“退出”。Windows 双击图标打开网页，右键显示菜单。
 macOS 点击菜单栏图标显示菜单，Linux 按桌面环境的原生方式显示菜单。
-关闭网页后服务仍继续采集。选择“重启”会等待服务关闭，再启动新进程加载更新后的代码。
+关闭网页后服务仍继续采集。选择“重启”会等待服务关闭，再启动同一个可执行文件。更新应用时请先退出再编译。
 重启会优先使用当前端口，不会自动打开新标签页。如端口已被占用，可选择“打开网页”访问新地址。
 选择“退出”会停止服务并等待正在进行的工作结束。
 日志保存在应用数据目录的 `tray.log`（自动轮转）.
 
-Windows 若希望使用不创建控制台窗口的 Python 运行服务, 可从 PowerShell 启动:
+Windows 可从 PowerShell 隐藏控制台启动。原有的 pythonw 快捷方式在源码目录仍可用。
 
 ```powershell
-uv run pythonw -m codex_token_report.cli --tray
+Start-Process -FilePath .\backend\target\release\codex-token-report.exe -ArgumentList '--tray' -WindowStyle Hidden
 ```
 
 macOS / Linux 若希望关闭终端后继续运行, 可从图形桌面的终端启动:
 
 ```sh
-nohup uv run codex-token-report --tray --no-browser >/dev/null 2>&1 &
+nohup ./backend/target/release/codex-token-report --tray --no-browser >/dev/null 2>&1 &
 ```
 
-Linux 需在图形桌面会话中运行, 并安装 GTK 3 和 AppIndicator / Ayatana AppIndicator
-的系统库及 GI introspection 数据. 虚拟环境中还需 PyGObject; 先按
-[PyGObject 官方安装说明](https://pygobject.gnome.org/getting_started.html)准备发行版所需的构建依赖,
-再运行:
+Linux 托盘需在图形桌面会话中运行，编译前安装 GTK 3 和 AppIndicator / Ayatana AppIndicator 的开发库。GNOME 可能需要托盘扩展。系统目录选择使用 zenity 或 kdialog，也可以手动填入路径。
 
 ```sh
-uv sync --locked --extra tray-linux
-uv run --extra tray-linux codex-token-report --tray
+cargo build --manifest-path backend/Cargo.toml --release --locked --features linux-tray
+./backend/target/release/codex-token-report --tray
 ```
 
-后续启动（包括 `nohup` 后的 `uv run`）也需保留 `--extra tray-linux`, 避免 uv 同步时移除可选依赖.
-GNOME 等桌面可能还需启用托盘扩展; 具体限制见
-[pystray 后端说明](https://pystray.readthedocs.io/en/latest/usage.html#supported-backends).
-仅支持默认点击、不支持菜单的 Xorg 后端会明确报错, 避免缺少“退出”入口.
-无图形桌面或托盘不可用时, 可运行 `uv run codex-token-report` 使用普通网页模式.
-当前原生托盘交互已在 Windows 验证; macOS / Linux 仍需对应桌面环境实机验证.
+无桌面环境时省略构建参数 `--features linux-tray`，启动时改用 `--no-browser`。Rust 托盘和独立窗口还需在各平台做交互验证。
 
 ## 日志目录与数据保存
 
@@ -128,6 +120,12 @@ GNOME 等桌面可能还需启用托盘扩展; 具体限制见
 macOS / Linux 为 `~/.local/share/codex-token-report/usage.sqlite3`. 可通过 `--data-dir`
 或 `CODEX_TOKEN_REPORT_DATA_DIR` 指定持久数据目录; 不要把它放进将被清空的日志目录.
 
+### 历史数据和回退
+
+升级前退出旧服务，避免两套程序同时处理同一个目录。Rust 会用 SQLite 在线备份接口读取旧统计库已提交的内容（含 WAL），对备份运行 `quick_check`，成功后才升级表和索引。可在数据目录的 `backups/before-rust-*.sqlite3` 找到这份快照。已完成该步骤的库和全新库不会在每次启动时重复备份。备份与统计库一样包含私密信息。
+
+Rust 沿用旧检查点、事件标识、价格快照、设置和额度历史。如需回看升级前状态，先退出服务，把同一目录下现有数据库及其 WAL 文件一起保留，再将升级前的备份复制到**新的空数据目录**并命名为 `usage.sqlite3`，用 `--data-dir` 指向它。该备份只包含升级前的数据。
+
 ### 长时间范围汇总
 
 用量总览和 CSV 导出共用本地数据库中的小时汇总。快照价和现价分别保存，切换日期范围或重启程序后仍可复用。程序按 UTC 小时保存数据，按设置的时区展示。当前小时和查询边界上未选满的小时会读取原始调用，保留精确的起止时间。
@@ -141,6 +139,8 @@ macOS / Linux 为 `~/.local/share/codex-token-report/usage.sqlite3`. 可通过 `
 自动扫描通常只检查监听器报告的日志路径。目录变动、监听恢复或文件读到一半又变化时，
 会安排全量补扫。启动、手动和定时扫描也会检查整个目录。自动扫描的 `discovered_files`
 表示这次检查的文件数。
+
+已有浏览器标签页通过 `/api/usage-events` 接收扫描完成通知，网络中断时仍会检查 `/api/health`。网页发起手动扫描时传入 `{"background_prices":true}`，本地扫描完成后立即返回，在线价格检查放在后台进行。价格更新后再读取受影响的报表。原来不带请求体的 `POST /api/scan` 仍等待价格检查完成。
 
 `--scan-only`、`POST /api/scan` 的结果及报表中的 `last_scan` 包含 `duration_seconds`
 和 `timings_seconds`. 分阶段字段为 `discovery`（文件发现与检查点读取）、`session_files`
@@ -169,13 +169,13 @@ $env:CODEX_TOKEN_REPORT_CODEX_BIN = "C:\path\to\codex.exe"
 只更新本地统计数据库, 不启动网页:
 
 ```powershell
-uv run codex-token-report --scan-only
+./backend/target/release/codex-token-report --scan-only
 ```
 
 指定 Codex 目录和数据目录（Windows / PowerShell）:
 
 ```powershell
-uv run codex-token-report `
+./backend/target/release/codex-token-report `
   --codex-home "$env:USERPROFILE\.codex" `
   --data-dir "$env:LOCALAPPDATA\CodexTokenReport"
 ```
@@ -183,16 +183,15 @@ uv run codex-token-report `
 macOS / Linux 对应命令:
 
 ```sh
-uv run codex-token-report --codex-home "$HOME/.codex" --data-dir "$HOME/.local/share/codex-token-report"
+./backend/target/release/codex-token-report --codex-home "$HOME/.codex" --data-dir "$HOME/.local/share/codex-token-report"
 ```
 
 ## 可选桌面窗口
 
-桌面窗口使用 pywebview, 与浏览器和托盘模式分别启动. macOS / Linux 未实测.
+桌面窗口由 wry 调用系统 WebView。Windows 和 macOS 使用上面的 `--features desktop` 构建。Linux 需要 GTK 和 WebKitGTK 等开发库，构建时使用 `--features linux-tray,desktop`。
 
 ```sh
-uv sync --locked --extra desktop
-uv run --extra desktop codex-token-report-desktop
+./backend/target/release/codex-token-report --desktop
 ```
 
 ## 前端构建与更新
@@ -205,25 +204,32 @@ npm --prefix frontend ci
 npm --prefix frontend run build
 ```
 
-构建产物会更新到 `src/codex_token_report/static/webui/`. 更新代码后, 关闭旧服务,
-在仓库根目录重新启动, 然后刷新浏览器页面:
+构建产物会更新到 `src/codex_token_report/static/webui/`。关闭旧服务后，在仓库根目录重新编译并启动，然后刷新浏览器页面。Linux 根据上文替换构建选项。
 
 ```powershell
-uv run codex-token-report
+cargo build --manifest-path backend/Cargo.toml --locked --release --features desktop
+./backend/target/release/codex-token-report
 ```
 
 后端不会自动重载; 若页面与运行中的后端版本不匹配, 统计区会明确提示重启.
 
 ## 开发与测试
 
+Rust 后端的测试使用临时目录。原 Python 实现作为旧版兼容和数据对照基线，相关测试和校验脚本使用 Python 3.12+ 与 uv。
+
+后端内嵌 `backend/api/` 下的接口说明，保留 `/openapi.json`、`/docs`、`/redoc`。后两个文档页面与旧版一样会加载外部样式和脚本，普通报表使用内嵌前端。修改接口或 Cargo 版本后，更新 `scripts/export_openapi.py` 中的接口差异并用 `uv run python scripts/export_openapi.py` 重新导出，再构建后端。
+
 ```powershell
+cargo test --manifest-path backend/Cargo.toml --locked
+cargo clippy --manifest-path backend/Cargo.toml --locked --all-targets -- -D warnings
 uv sync --locked --extra dev
 uv run --extra dev ruff check src tests scripts
 uv run --extra dev pytest
+uv run python scripts/verify_rust_backend.py
 ```
 
 WebUI 使用 React, 源码位于 `frontend/`, 按页面、共享组件、数据请求和翻译模块拆分.
-生产构建随 Python 包分发, 正常启动不需要 Node.js. 修改前端需安装 Node.js 20 或更新版本:
+生产构建内嵌于 Rust 程序，正常启动不需要 Node.js。修改前端需安装 Node.js 20 或更新版本。
 
 ```powershell
 cd frontend
@@ -233,6 +239,28 @@ npm run build
 ```
 
 热更新开发和扩展方式见 [前端开发说明](../frontend/README.md).
+
+## 扫描性能对照
+
+Windows 本机实测，Python 3.12，Rust release。两套实现依次读取同一批冻结的 JSONL 副本，未清空操作系统文件缓存。测试时关闭了在线价格和账号读取，未复制源目录的 trace 库和标题索引。不同磁盘、后台负载和数据分布下，结果会有差异。
+
+| 场景 | Python | Rust | 加速 |
+| --- | ---: | ---: | ---: |
+| 空库首次导入，含进程启动和退出 | 101.61 秒 | 11.11 秒 | 9.14 倍 |
+| 文件未变，再次执行扫描命令 | 2.34 秒 | 0.29 秒 | 8.13 倍 |
+| 历史库每次追加一条记录后手动扫描，取内部耗时中位数 | 833 毫秒 | 108 毫秒 | 7.73 倍 |
+
+前两项使用 1,043 个文件，共 2,185,801,010 字节，Python 先运行，各计时一次。两版导入的 46,664 条用量、46,791 条会话额度观测和 46,664 条价格快照相符，均报告 1 个解析错误。对照脚本在每轮结束后按主键检查 10 张表，解析器状态按 JSON 内容比较，忽略运行时写入时间，浮点数绝对误差上限为 0.000001。
+
+第三项使用 1,044 个文件和已有约 16 万条用量的统计库副本。两个版本交替追加一条模拟记录、扫描整个目录并从同一个检查点续读。各预热一次，再各测 8 次。每轮核对只扫描 1 个变化文件、只追加 1 条用量。计时采用 `duration_seconds`，不含文件监听合并等待、首次升级备份、HTTP 和渲染。
+
+复现时先编译 release，再使用以下命令。它们会把私密数据临时复制到仓库的 `.data/`，正常结束时自动清理。请预留充足磁盘空间。第一条命令以只读方式打开指定库，用副本对比新旧离线接口。后两条分别运行上述导入和追加测试。可用 `--limit 50` 缩小日志样本，或在导入测试中用 `--rust-first` 交换执行顺序。
+
+```powershell
+uv run python scripts/verify_rust_backend.py --history "$env:LOCALAPPDATA\CodexTokenReport\usage.sqlite3" --day 2026-12-15
+uv run python scripts/benchmark_scan.py --codex-home "$HOME\.codex"
+uv run python scripts/benchmark_scan.py --codex-home "$HOME\.codex" --append-history "$env:LOCALAPPDATA\CodexTokenReport\usage.sqlite3"
+```
 
 ## 输出速度与模型耗时
 

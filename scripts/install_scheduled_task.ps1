@@ -16,10 +16,18 @@ if (-not (Test-Path -LiteralPath $pyproject)) {
     throw "找不到 $pyproject"
 }
 
-$uv = (Get-Command uv -ErrorAction Stop).Source
+$binary = Join-Path $resolvedProject 'backend\target\release\codex-token-report.exe'
+if ($env:CODEX_TOKEN_REPORT_BIN) {
+    $binary = (Resolve-Path -LiteralPath $env:CODEX_TOKEN_REPORT_BIN).Path
+}
+$arguments = '--scan-only'
+if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+    $binary = (Get-Command uv -ErrorAction Stop).Source
+    $arguments = 'run codex-token-report --scan-only'
+}
 $action = New-ScheduledTaskAction `
-    -Execute $uv `
-    -Argument 'run codex-token-report --scan-only' `
+    -Execute $binary `
+    -Argument $arguments `
     -WorkingDirectory $resolvedProject
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $settings = New-ScheduledTaskSettingsSet `
