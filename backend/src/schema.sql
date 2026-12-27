@@ -29,11 +29,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     working_directory TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_date ON usage_events(local_date);
-CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_events(model);
 CREATE INDEX IF NOT EXISTS idx_usage_source_file ON usage_events(source_file);
-CREATE INDEX IF NOT EXISTS idx_usage_turn_id ON usage_events(turn_id);
-CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_events(timestamp_utc);
 CREATE INDEX IF NOT EXISTS idx_usage_response_id ON usage_events(response_id);
 CREATE INDEX IF NOT EXISTS idx_usage_fallback_identity ON usage_events(
     response_id, timestamp_utc, source_kind, input_tokens, output_tokens, total_tokens
@@ -287,10 +283,6 @@ CREATE TABLE IF NOT EXISTS session_quota_observations (
     source_file TEXT NOT NULL,
     ordinal INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_session_quota_session_time
-ON session_quota_observations(session_id, timestamp_utc DESC);
-CREATE INDEX IF NOT EXISTS idx_session_quota_reset
-ON session_quota_observations(limit_id, slot, window_minutes, resets_at);
 
 CREATE TABLE IF NOT EXISTS quota_account_reads (
     id INTEGER PRIMARY KEY,

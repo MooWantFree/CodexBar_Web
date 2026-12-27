@@ -52,7 +52,10 @@ async fn interrupted() {
 fn run(opts: &Options, config: &Config) -> Result<()> {
     if opts.scan_only {
         let _guard = instance::scan_guard(&config.data)?;
-        let (cfg, mut c) = service::initialize(config.clone())?;
+        // Startup may have built a TEMP price lookup. Use a private scan
+        // connection, as the HTTP worker does, and keep the WAL open.
+        let (cfg, _db) = service::initialize(config.clone())?;
+        let mut c = codex_report::db::connect(&cfg.database())?;
         let result = scan::scan(&mut c, &cfg.home, &cfg.timezone, false, None)?;
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());

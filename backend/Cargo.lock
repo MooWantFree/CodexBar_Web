@@ -471,6 +471,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "crossbeam-channel",
  "dirs",
  "fs2",
  "gtk",

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "9";
 const ROOTS: [&str; 2] = ["sessions", "archived_sessions"];
+const LARGE_BATCH: usize = 128;
 
 fn now() -> String {
     extras::iso(Utc::now())
@@ -134,20 +135,43 @@ struct Job {
     old: Option<storage::Checkpoint>,
 }
 
-fn walk(root: &Path, stats: &mut Stats, visit: &mut impl FnMut(PathBuf, Stamp)) {
-    let mut dirs = vec![resolved(root)];
-    while let Some(dir) = dirs.pop() {
+// Only directories can add work. Each queued or active directory keeps one
+// sender, so all workers finish once the last directory and file are handled.
+enum Entry {
+    Directory(PathBuf, crossbeam_channel::Sender<Entry>),
+    File(PathBuf),
+}
+
+// Bound the backlog of file paths and completed metadata reads independently.
+// Directory producers are also consumers, so they must never block enqueuing
+// work for each other. A busy queue makes them inspect the file themselves.
+const DISCOVERY_BUFFER: usize = 256;
+
+struct Walk {
+    found: crossbeam_channel::Sender<(PathBuf, Stamp)>,
+    stats: Stats,
+}
+
+impl Walk {
+    fn file(&mut self, path: PathBuf) -> Result<()> {
+        // NTFS directory entries can lag an open writer. Check every
+        // file directly, even if the watcher saw no change.
+        self.stats.discovered += 1;
+        match path.metadata().ok().and_then(|m| stamp(&m).ok()) {
+            Some(before) => self.found.send((path, before))?,
+            None => self.stats.unreadable(),
+        }
+        Ok(())
+    }
+
+    fn directory(&mut self, dir: PathBuf, send: &crossbeam_channel::Sender<Entry>) -> Result<()> {
         let Ok(entries) = dir.read_dir() else {
-            stats.unreadable();
-            continue;
+            self.stats.unreadable();
+            return Ok(());
         };
         for entry in entries {
-            let Ok(e) = entry else {
-                stats.unreadable();
-                continue;
-            };
-            let Ok(kind) = e.file_type() else {
-                stats.unreadable();
+            let Ok((e, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
+                self.stats.unreadable();
                 continue;
             };
             let path = e.path();
@@ -155,35 +179,104 @@ fn walk(root: &Path, stats: &mut Stats, visit: &mut impl FnMut(PathBuf, Stamp)) 
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;
-                    // Avoid following directory junctions back into this tree.
+                    // Do not follow junctions back into this tree.
                     if e.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
                         continue;
                     }
                 }
-                dirs.push(path);
+                send.send(Entry::Directory(path, send.clone()))?;
             } else if path
                 .extension()
                 .is_some_and(|v| v.eq_ignore_ascii_case("jsonl"))
             {
-                stats.discovered += 1;
-                let (path, info) = if kind.is_symlink() {
-                    (resolved(&path), path.metadata())
+                let path = if kind.is_symlink() {
+                    resolved(&path)
                 } else {
-                    // An NTFS directory entry can lag an open writer. Query the
-                    // path directly so periodic reconciliation sees missed appends.
-                    #[cfg(windows)]
-                    let info = path.metadata();
-                    #[cfg(not(windows))]
-                    let info = e.metadata();
-                    (path, info)
+                    path
                 };
-                match info.ok().and_then(|m| stamp(&m).ok()) {
-                    Some(st) => visit(path, st),
-                    None => stats.unreadable(),
+                if send.len() >= DISCOVERY_BUFFER {
+                    self.file(path)?;
+                } else {
+                    send.send(Entry::File(path))?;
                 }
             }
         }
+        Ok(())
     }
+
+    fn collect(mut self, queue: &crossbeam_channel::Receiver<Entry>) -> Result<Stats> {
+        for item in queue {
+            match item {
+                Entry::Directory(dir, send) => self.directory(dir, &send)?,
+                Entry::File(path) => self.file(path)?,
+            }
+        }
+        Ok(self.stats)
+    }
+}
+
+fn full_scan(c: &Connection, roots: &[PathBuf], stats: &mut Stats) -> Result<Vec<Job>> {
+    let (send, queue) = crossbeam_channel::unbounded();
+    for root in roots {
+        send.send(Entry::Directory(resolved(root), send.clone()))?;
+    }
+    drop(send);
+    thread::scope(|scope| -> Result<Vec<Job>> {
+        let (found, files) = crossbeam_channel::bounded(DISCOVERY_BUFFER);
+        let mut handles = Vec::new();
+        for _ in 0..worker_count() {
+            let walker = Walk {
+                found: found.clone(),
+                stats: Stats::default(),
+            };
+            let queue = &queue;
+            handles.push(
+                thread::Builder::new()
+                    .name("rollout-discovery".into())
+                    .spawn_scoped(scope, move || walker.collect(queue))?,
+            );
+        }
+        drop(found);
+        // Read the small checkpoint fields concurrently with filesystem I/O.
+        // SQLite always stays on the calling thread.
+        let mut stmt = c.prepare("SELECT source_file,mtime_ns,size_bytes FROM file_state")?;
+        let fingerprints = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, i64>(1)?, r.get::<_, u64>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut jobs = Vec::new();
+        for (path, before) in files {
+            let key = path.to_string_lossy();
+            let old = match fingerprints.get(key.as_ref()) {
+                Some(&v) if v == (before.mtime_ns, before.size) => {
+                    stats.unchanged += 1;
+                    continue;
+                }
+                Some(_) => storage::checkpoint(c, &key)?,
+                None => None,
+            };
+            jobs.push(Job { path, before, old });
+        }
+        for handle in handles {
+            let batch = handle
+                .join()
+                .map_err(|_| anyhow!("rollout discovery worker failed"))??;
+            stats.discovered += batch.discovered;
+            stats.errors += batch.errors;
+            stats.retry |= batch.retry;
+        }
+        Ok(jobs)
+    })
+}
+
+fn worker_count() -> usize {
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
 }
 
 fn discover(
@@ -192,14 +285,16 @@ fn discover(
     paths: Option<&[PathBuf]>,
     stats: &mut Stats,
 ) -> Result<(Vec<Job>, Vec<String>)> {
-    let roots = ROOTS.map(|name| home.join(name));
-    let missing = roots
-        .iter()
-        .filter(|d| !d.exists())
+    let (roots, missing): (Vec<_>, Vec<_>) = ROOTS
+        .map(|name| home.join(name))
+        .into_iter()
+        .partition(|d| d.exists());
+    let missing = missing
+        .into_iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let mut jobs = Vec::new();
-    if let Some(watched) = paths {
+    let mut jobs = if let Some(watched) = paths {
+        let mut jobs = Vec::new();
         let unique: HashSet<_> = watched.iter().map(|p| resolved(p)).collect();
         stats.discovered = unique.len();
         for path in unique {
@@ -217,44 +312,16 @@ fn discover(
                 jobs.push(Job { path, before, old });
             }
         }
+        jobs
+    } else if roots.is_empty() {
+        Vec::new()
     } else {
-        let mut stmt = c.prepare("SELECT source_file,mtime_ns,size_bytes FROM file_state")?;
-        let fingerprints = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, i64>(1)?, r.get::<_, u64>(2)?),
-                ))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        for root in roots.iter().filter(|d| d.exists()) {
-            let mut unchanged = 0;
-            walk(root, stats, &mut |path, before| {
-                if fingerprints.get(path.to_string_lossy().as_ref())
-                    == Some(&(before.mtime_ns, before.size))
-                {
-                    unchanged += 1;
-                } else {
-                    jobs.push(Job {
-                        path,
-                        before,
-                        old: None,
-                    });
-                }
-            });
-            stats.unchanged += unchanged;
-        }
-        for job in &mut jobs {
-            let path = job.path.to_string_lossy();
-            if fingerprints.contains_key(path.as_ref()) {
-                job.old = storage::checkpoint(c, &path)?;
-            }
-        }
-    }
-    // Casing affects string ordering on Windows and therefore the last
-    // physical source recorded when several copies have the same session id.
+        full_scan(c, &roots, stats)?
+    };
+    // Arrival order depends on worker scheduling. On Windows keep the
+    // case-insensitive order and break ties on case-sensitive volumes.
     #[cfg(windows)]
-    jobs.sort_by_cached_key(|job| job.path.to_string_lossy().to_lowercase());
+    jobs.sort_by_cached_key(|job| (job.path.to_string_lossy().to_lowercase(), job.path.clone()));
     #[cfg(not(windows))]
     jobs.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((jobs, missing))
@@ -319,10 +386,7 @@ fn pipeline(
         tx.commit()?;
         return Ok(());
     }
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4)
-        .min(jobs.len());
+    let workers = worker_count().min(jobs.len());
     thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(workers);
         let mut lanes = Vec::with_capacity(workers);
@@ -350,20 +414,33 @@ fn pipeline(
                 let mut parsed = lanes[next % workers].recv()?;
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let began = Instant::now();
+                let build_indexes =
+                    next == 0 && jobs.len() >= LARGE_BATCH && crate::db::defer_empty_indexes(&tx)?;
+                // Amortize index creation over a larger first batch. Check
+                // the time budget between files; one file and the final
+                // index builds can still take the transaction past it.
+                let (budget, idle) = if build_indexes {
+                    (Duration::from_secs(3), Duration::from_millis(200))
+                } else {
+                    (Duration::from_secs(1), Duration::from_millis(40))
+                };
                 let scanned_at = now();
                 loop {
                     write_file(&tx, aliases, stats, &jobs[next], parsed, &scanned_at)?;
                     next += 1;
-                    if next == jobs.len() || began.elapsed() >= Duration::from_secs(1) {
+                    if next == jobs.len() || began.elapsed() >= budget {
                         break;
                     }
-                    match lanes[next % workers].recv_timeout(Duration::from_millis(40)) {
+                    match lanes[next % workers].recv_timeout(idle) {
                         Ok(item) => parsed = item,
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             return Err(anyhow!("rollout parser disconnected"))
                         }
                     }
+                }
+                if build_indexes {
+                    crate::db::create_read_indexes(&tx)?;
                 }
                 tx.commit()?;
             }
@@ -380,10 +457,32 @@ fn pipeline(
     })
 }
 
-fn import(c: &mut Connection, mut jobs: &mut [Job], tz: Tz, stats: &mut Stats) -> Result<()> {
+fn import(c: &mut Connection, jobs: &mut [Job], tz: Tz, stats: &mut Stats) -> Result<()> {
     if jobs.is_empty() {
         return Ok(());
     }
+    // Indexed UPSERTs can spill SQLite's per-statement rollback journal to
+    // disk. Keep it and first-batch index sorts in memory during import.
+    // Leave WAL durability and the temp policy for reports and classification
+    // unchanged.
+    // Changing temp_store discards TEMP objects, so respect existing callers.
+    let use_memory = c.pragma_query_value(None, "temp_store", |r| r.get::<_, i32>(0))? == 0
+        && c.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM temp.sqlite_schema)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if use_memory {
+        c.pragma_update(None, "temp_store", "MEMORY")?;
+    }
+    let result = import_files(c, jobs, tz, stats);
+    if use_memory {
+        c.pragma_update(None, "temp_store", "DEFAULT")?;
+    }
+    result
+}
+
+fn import_files(c: &mut Connection, mut jobs: &mut [Job], tz: Tz, stats: &mut Stats) -> Result<()> {
     let mut aliases = storage::Aliases::load(c, jobs)?;
     while !jobs.is_empty() {
         let mut names = HashSet::new();
@@ -423,7 +522,7 @@ pub fn scan(
     let mut stats = Stats::default();
     let (mut jobs, missing) = discover(conn, home, log_paths, &mut stats)?;
     let discovered = Instant::now();
-    let bulk = jobs.len() >= 128
+    let bulk = jobs.len() >= LARGE_BATCH
         || jobs
             .iter()
             .fold(0_u64, |sum, job| sum.saturating_add(job.before.size))
@@ -472,6 +571,38 @@ pub fn scan(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn discovery_drains_a_wide_directory_and_stops_on_checkpoint_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions");
+        fs::create_dir(&dir)?;
+        let count = DISCOVERY_BUFFER * 3;
+        for i in 0..count {
+            fs::write(dir.join(format!("{i:04}.jsonl")), b"{}\n")?;
+        }
+        // A failed checkpoint lookup must unblock the metadata senders.
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE file_state(source_file TEXT, mtime_ns INTEGER, size_bytes INTEGER)",
+        )?;
+        db.execute(
+            "INSERT INTO file_state VALUES (?,0,0)",
+            [resolved(&dir.join("0000.jsonl")).to_string_lossy().as_ref()],
+        )?;
+        assert!(discover(&db, root.path(), None, &mut Stats::default()).is_err());
+        db.execute("DELETE FROM file_state", [])?;
+        let mut stats = Stats::default();
+        let (jobs, missing) = discover(&db, root.path(), None, &mut stats)?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(stats.discovered, count);
+        assert_eq!(jobs.len(), count);
+        assert!(!stats.retry);
+        for (i, job) in jobs.iter().enumerate() {
+            assert!(job.path.ends_with(format!("{i:04}.jsonl")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn changed_source_between_discovery_and_read_is_retried() -> Result<()> {

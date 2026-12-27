@@ -20,6 +20,7 @@ axum = "0.8"
 chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["env","derive"] }
+crossbeam-channel = "0.5"
 dirs = "6"
 fs2 = "0.4"
 hex = "0.4"

@@ -582,6 +582,72 @@ fn scoped_rename_fallback_alias_and_unavailable_file_retry() -> Result<()> {
 }
 
 #[test]
+fn full_discovery_finds_unannounced_appends_rewrites_and_new_files() -> Result<()> {
+    let (home, mut c, _) = fixture()?;
+    let old = home.path().join("sessions/2020/01/01/历史");
+    let archive = home.path().join("archived_sessions");
+    fs::create_dir_all(&old)?;
+    fs::create_dir_all(&archive)?;
+    for i in 0..160 {
+        let dir = if i % 2 == 0 { &old } else { &archive };
+        let file = dir.join(format!("rollout-{i:03}.jsonl"));
+        lines(&file, &[meta(&format!("session-{i}")), usage("base", 1)])?;
+    }
+    fs::write(old.join("unrelated.jsonl.bak"), b"invalid")?;
+    let active = old.join("rollout-active.JSONL");
+    lines(&active, &[meta("active"), usage("start", 1)])?;
+    let manual = |c: &mut Connection| scan(c, home.path(), "UTC", true, None);
+    let first = manual(&mut c)?;
+    assert_eq!(first["discovered_files"], 161);
+    assert_eq!(first["scanned_files"], 161);
+    assert_eq!(first["parse_errors"], 0);
+    assert_eq!(manual(&mut c)?["unchanged_files"], 161);
+
+    // Do not close the writer or send a watcher event. A directory listing
+    // alone can still show the previous size on Windows.
+    let mut writer = OpenOptions::new().append(true).open(&active)?;
+    writeln!(writer, "{}", usage("next", 2))?;
+    assert_eq!(
+        scan(&mut c, home.path(), "UTC", true, Some(&[]))?["discovered_files"],
+        0
+    );
+    let appended = manual(&mut c)?;
+    assert_eq!(appended["incremental_files"], 1);
+    assert_eq!(appended["stored_events"], 1);
+    assert_eq!(appended["unchanged_files"], 160);
+    assert_eq!(appended["retry_required"], false);
+    drop(writer);
+    manual(&mut c)?;
+
+    // Change only the time and content, keeping the byte length identical.
+    let changed = archive.join("rollout-001.jsonl");
+    let previous = changed.metadata()?;
+    let body =
+        fs::read_to_string(&changed)?.replace("\"input_tokens\":100", "\"input_tokens\":101");
+    assert_eq!(body.len() as u64, previous.len());
+    fs::write(&changed, body)?;
+    fs::File::options()
+        .write(true)
+        .open(&changed)?
+        .set_modified(previous.modified()? + std::time::Duration::from_secs(10))?;
+    lines(&old.join("new.jsonl"), &[meta("new"), usage("added", 1)])?;
+    let found = manual(&mut c)?;
+    assert_eq!(found["scanned_files"], 2);
+    assert_eq!(found["unchanged_files"], 160);
+    assert_eq!(found["retry_required"], false);
+    assert_eq!(
+        get::<i64>(
+            &c,
+            "SELECT input_tokens FROM usage_events WHERE session_id='session-1'"
+        ),
+        101
+    );
+    assert_eq!(get::<usize>(&c, "SELECT count(*) FROM usage_events"), 163);
+    assert_eq!(manual(&mut c)?["unchanged_files"], 162);
+    Ok(())
+}
+
+#[test]
 fn many_files_use_bounded_batches_stable_order_and_worktree_identity() -> Result<()> {
     let (home, mut c, path) = fixture()?;
     let repo = home.path().join("repo");
@@ -748,19 +814,70 @@ fn generated_bulk_import() -> Result<()> {
 #[test]
 fn failing_writer_cancels_bounded_workers_and_can_restart() -> Result<()> {
     let (home, mut c, path) = fixture()?;
-    for i in 0..48 {
+    const FILES: usize = 140;
+    for i in 0..FILES {
         let file = path.with_file_name(format!("rollout-{i:03}.jsonl"));
         lines(&file, &[meta(&format!("session-{i}")), usage("call", 1)])?;
     }
+    let indexes = |conn: &Connection| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
     c.execute_batch(
-        "CREATE TRIGGER fail_pipeline BEFORE INSERT ON file_state
+        "DROP INDEX idx_usage_model;
+        CREATE INDEX idx_usage_model ON usage_events(model, local_date);
+        CREATE TRIGGER fail_pipeline BEFORE INSERT ON file_state
+        WHEN NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_usage_report_tier')
+            AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_usage_model')
         BEGIN SELECT RAISE(ABORT,'stop multi-file writer'); END;",
     )?;
-    assert!(run(&mut c, &home).is_err());
+    let original = indexes(&c)?;
+    let err = run(&mut c, &home).unwrap_err();
+    assert!(format!("{err:#}").contains("stop multi-file writer"));
+    assert_eq!(indexes(&c)?, original);
+    assert_eq!(get::<i64>(&c, "PRAGMA temp_store"), 0);
     assert_eq!(get::<i64>(&c, "SELECT count(*) FROM file_state"), 0);
     assert_eq!(get::<i64>(&c, "SELECT count(*) FROM usage_events"), 0);
     assert!(db::metadata(&c, "last_scan")?.is_none());
     c.execute_batch("DROP TRIGGER fail_pipeline")?;
-    assert_eq!(run(&mut c, &home)?["stored_events"], 48);
+    assert_eq!(run(&mut c, &home)?["stored_events"], FILES);
+    assert_eq!(indexes(&c)?, original);
+    assert_eq!(get::<i64>(&c, "PRAGMA temp_store"), 0);
+    assert_eq!(get::<i64>(&c, "PRAGMA foreign_keys"), 1);
+    assert_eq!(get::<String>(&c, "PRAGMA journal_mode"), "wal");
+
+    // A large backlog on a populated database must keep the indexes online.
+    c.execute_batch(
+        "CREATE TRIGGER ensure_index BEFORE INSERT ON file_state
+        WHEN NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_usage_report_tier')
+        BEGIN SELECT RAISE(ABORT,'dropped historical index'); END;",
+    )?;
+    for i in FILES..2 * FILES {
+        let file = path.with_file_name(format!("rollout-{i:03}.jsonl"));
+        lines(&file, &[meta(&format!("session-{i}")), usage("call", 1)])?;
+    }
+    assert_eq!(run(&mut c, &home)?["stored_events"], FILES);
+    assert_eq!(
+        get::<usize>(&c, "SELECT count(*) FROM usage_events"),
+        2 * FILES
+    );
+    assert_eq!(indexes(&c)?, original);
+    Ok(())
+}
+
+#[test]
+fn import_preserves_caller_temp_tables_and_explicit_storage_policy() -> Result<()> {
+    let (home, mut c, path) = fixture()?;
+    c.execute_batch("CREATE TEMP TABLE sentinel AS SELECT 42 AS value")?;
+    lines(&path, &[meta("child"), usage("call", 1)])?;
+    assert_eq!(run(&mut c, &home)?["stored_events"], 1);
+    assert_eq!(get::<i64>(&c, "SELECT value FROM temp.sentinel"), 42);
+    c.pragma_update(None, "temp_store", "FILE")?;
+    lines(&path, &[usage("call-2", 2)])?;
+    assert_eq!(run(&mut c, &home)?["stored_events"], 1);
+    assert_eq!(get::<i64>(&c, "PRAGMA temp_store"), 1);
     Ok(())
 }

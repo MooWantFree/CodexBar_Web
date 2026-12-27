@@ -242,6 +242,56 @@ npm run build
 
 ## 扫描性能对照
 
+### 目录遍历和文件属性读取
+
+手动、启动和定时扫描会同时遍历子目录、读取文件属性和查询 SQLite 检查点。文件发现和日志解析依次执行，各自最多使用 4 个工作线程。每个 JSONL 文件都按路径查询大小和修改时间，避免漏掉写入句柄尚未关闭的追加记录。文件监听触发的小范围扫描仍只检查收到的路径。
+
+在 Windows 上对比已优化 SQLite 写入的两个 Rust release 版本。两版使用同一份含 163,773 条用量的历史库快照、1,052 个冻结的日志文件和 1 个测试文件，分别启动离线服务。每组先预热两次，再交替发起手动扫描。下表取本机 `POST /api/scan` 请求耗时的中位数，包含 HTTP 往返，不含前端报表刷新。
+
+| 单次扫描 | 串行发现 | 并行发现 | 耗时降低 | 每版计时次数 |
+| --- | ---: | ---: | ---: | ---: |
+| 文件未变 | 117.8 毫秒 | 59.9 毫秒 | 49% | 36 |
+| 追加 1 条用量 | 119.6 毫秒 | 63.9 毫秒 | 47% | 36 |
+| 追加 500 条用量 | 304.2 毫秒 | 239.3 毫秒 | 21% | 12 |
+| 追加 2,000 条用量 | 638.9 毫秒 | 548.1 毫秒 | 14% | 6 |
+
+追加 1 条时，发现文件阶段（`discovery`）从 94.9 毫秒降至 39.2 毫秒，整个请求的第 90 百分位耗时从 131.8 毫秒降至 75.6 毫秒。对照结束后，两份统计库的 10 张业务表和 44 个索引一致，均通过 SQLite 完整性和外键检查。各轮测试的日志快照、历史库和机器负载有差异，表内配对数据可直接比较。
+
+另一次复测直接读取本机 1,052 个日志文件所在的目录、trace 库和会话标题，仍使用两个隔离的统计库副本。预热后交替执行 30 组扫描，排除其中 6 组有变化的样本。剩余 24 组无变化扫描的 HTTP 中位耗时从 122.6 毫秒降至 69.7 毫秒，其中发现文件从 93.4 毫秒降至 41.0 毫秒。
+
+复测时将 SQLite 优化版和目录遍历优化版分别编译到以下两个目录，或替换程序路径。脚本会临时复制私密日志和两份统计库到 `.data/`，正常结束后自动清理。
+
+```powershell
+$builds = @("--baseline-binary", "backend\target\sqlite-write\release\codex-token-report.exe", "--binary", "backend\target\discovery\release\codex-token-report.exe")
+uv run python scripts/benchmark_scan.py --codex-home "$HOME\.codex" @builds --append-history "$env:LOCALAPPDATA\CodexTokenReport\usage.sqlite3"
+```
+
+### SQLite 写入优化
+
+两个 Windows Rust release 版本都使用最多 4 个解析线程，按文件顺序写入 SQLite。对照版本为 `64c64ad`。扫描导入期间，SQLite 在内存中保存语句回滚所需的临时数据。空库首次处理至少 128 个文件时，先写入首批数据，再在同一事务内建好 12 个查询索引。已有记录的库保留索引，WAL、同步策略和外键检查保持不变。
+
+| 场景 | 优化前 | 优化后 | 计时次数 |
+| --- | ---: | ---: | ---: |
+| 空库首次导入，含进程启动和退出 | 10.23 秒 | 5.37 秒 | 4 |
+| 手动扫描，无文件变化 | 104 毫秒 | 105 毫秒 | 12 |
+| 同一个文件追加 1 条用量 | 112 毫秒 | 111 毫秒 | 16 |
+| 同一个文件追加 500 条用量 | 365 毫秒 | 293 毫秒 | 10 |
+| 同一个文件追加 2,000 条用量 | 934 毫秒 | 698 毫秒 | 6 |
+
+每个场景使用相同的离线 JSONL 副本，交替执行两个版本，取各自中位数。未清空系统文件缓存，未复制 trace 库和标题索引。首次导入读取 1,050 个文件，共 2,195,609,589 字节。两版均写入 47,007 条用量，报告 1 个解析错误，10 张表的业务数据和 44 个索引一致。
+
+手动扫描使用同一份含 163,603 条用量的历史库快照，各自启动独立服务。每组先预热两次，再计时本机 `POST /api/scan` 请求，包含目录检查和 HTTP 往返，不含页面渲染。追加 1 条时，优化版检查目录就用了约 86 毫秒。追加 2,000 条时，解析和写入阶段（`session_files`）从 622 毫秒降至 374 毫秒。
+
+复测时将两个版本分别编译至不同目录，替换以下示例中的程序路径。脚本在 `.data/` 中临时保存私密日志，第二条命令还会生成两份统计库副本，正常结束后自动清理。
+
+```powershell
+$builds = @("--baseline-binary", "backend\target\release\codex-token-report.exe", "--binary", "backend\target\sqlite-write\release\codex-token-report.exe")
+uv run python scripts/benchmark_scan.py --codex-home "$HOME\.codex" @builds
+uv run python scripts/benchmark_scan.py --codex-home "$HOME\.codex" @builds --append-history "$env:LOCALAPPDATA\CodexTokenReport\usage.sqlite3"
+```
+
+### 最初的 Python 与 Rust 对照
+
 Windows 本机实测，Python 3.12，Rust release。两套实现依次读取同一批冻结的 JSONL 副本，未清空操作系统文件缓存。测试时关闭了在线价格和账号读取，未复制源目录的 trace 库和标题索引。不同磁盘、后台负载和数据分布下，结果会有差异。
 
 | 场景 | Python | Rust | 加速 |

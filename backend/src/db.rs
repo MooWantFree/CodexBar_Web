@@ -27,6 +27,62 @@ pub fn set_metadata(c: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+// Secondary indexes used by reports and subsequent scans. Keep the source
+// and response lookup indexes, uniqueness constraints and triggers online
+// throughout the import: the next file may refer to a row just inserted.
+const READ_INDEXES: &[(&str, &str)] = &[
+    ("idx_usage_date", "usage_events(local_date)"),
+    ("idx_usage_model", "usage_events(model)"),
+    ("idx_usage_turn_id", "usage_events(turn_id)"),
+    ("idx_usage_timestamp", "usage_events(timestamp_utc)"),
+    ("idx_usage_project", "usage_events(project_key)"),
+    ("idx_usage_session_id", "usage_events(session_id)"),
+    ("idx_usage_report_model", "usage_events(COALESCE(pricing_model, model),event_id)"),
+    ("idx_usage_report_tier", "usage_events(service_tier,event_id,timestamp_utc)"),
+    ("idx_usage_unclassified_time", "usage_events(timestamp_utc) WHERE tier_source IS NULL AND turn_id IS NOT NULL AND turn_id != ''"),
+    ("idx_usage_filename_suffix", "usage_events(substr(source_file,-18))"),
+    ("idx_session_quota_session_time", "session_quota_observations(session_id, timestamp_utc DESC)"),
+    ("idx_session_quota_reset", "session_quota_observations(limit_id, slot, window_minutes, resets_at)"),
+];
+
+pub(crate) fn create_read_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    for (name, target) in READ_INDEXES {
+        tx.execute(
+            &format!("CREATE INDEX IF NOT EXISTS {name} ON {target}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// On the very first large batch, build indexes once over inserted rows.
+/// Both DDL operations must be in the same write transaction as the rows.
+/// Other connections see either the old empty schema or the indexed batch.
+pub(crate) fn defer_empty_indexes(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+    let empty: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM usage_events)
+            AND NOT EXISTS(SELECT 1 FROM file_state)
+            AND NOT EXISTS(SELECT 1 FROM usage_event_exclusions)
+            AND NOT EXISTS(SELECT 1 FROM session_quota_observations)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !empty {
+        return Ok(false);
+    }
+    // Leave custom or old index definitions alone, even on an empty table.
+    let mut check = tx.prepare(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=? AND sql=?)",
+    )?;
+    for (name, target) in READ_INDEXES {
+        let definition = format!("CREATE INDEX {name} ON {target}");
+        if check.query_row([*name, &definition], |r| r.get::<_, bool>(0))? {
+            tx.execute(&format!("DROP INDEX main.{name}"), [])?;
+        }
+    }
+    Ok(true)
+}
+
 /// A consistent snapshot includes committed WAL frames. Never copy the .sqlite3
 /// file alone, and never overwrite a previous backup.
 pub fn open_live(path: &Path) -> Result<Connection> {
@@ -163,6 +219,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         tx.execute("UPDATE file_state SET mtime_ns=-1", [])?;
     }
     tx.execute_batch(include_str!("upgrade.sql"))?;
+    create_read_indexes(&tx)?;
     for (key,sql) in [
         ("price_snapshot_queue_ready","INSERT OR IGNORE INTO price_snapshot_pending(event_id)
             SELECT e.event_id FROM usage_events e LEFT JOIN event_price_snapshots s USING(event_id) WHERE s.event_id IS NULL"),
