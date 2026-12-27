@@ -1,13 +1,12 @@
-use crate::{Board, locale::Labels, model::Preferences};
+use crate::{Board, model::Preferences};
 use anyhow::Result;
 use async_channel::Sender;
 use codex_report::service::State;
 use gpui_kit::*;
 use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
-use tray_icon::{
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
-};
+
+mod tray;
+use tray::Tray;
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -15,6 +14,8 @@ pub enum Command {
     Quick,
     Restart,
     Quit,
+    #[cfg(windows)]
+    TrayMenu(tray_icon::Rect),
     LocalChange,
     Language,
 }
@@ -29,83 +30,6 @@ pub struct Desktop {
 impl Desktop {
     pub fn send(&self, msg: Command) {
         let _ = self.sender.try_send(msg);
-    }
-}
-fn icon() -> Result<Icon> {
-    let mut rgba = Vec::new();
-    for y in 0i32..64 {
-        for x in 0i32..64 {
-            let outside = (x - x.clamp(15, 48)).pow(2) + (y - y.clamp(15, 48)).pow(2) > 225;
-            let bar = [(12, 34), (27, 17), (42, 25)]
-                .iter()
-                .any(|&(left, top)| (left..left + 10).contains(&x) && (top..48).contains(&y));
-            rgba.extend(if outside {
-                [0, 0, 0, 0]
-            } else if bar {
-                [255, 255, 255, 255]
-            } else {
-                [39, 102, 218, 255]
-            });
-        }
-    }
-    Ok(Icon::from_rgba(rgba, 64, 64)?)
-}
-struct Tray {
-    _icon: TrayIcon,
-    items: Vec<MenuItem>,
-}
-const ACTIONS: [(&str, Command); 4] = [
-    ("quick", Command::Quick),
-    ("open", Command::Open),
-    ("restart", Command::Restart),
-    ("quit", Command::Quit),
-];
-impl Tray {
-    fn new(host: &Desktop) -> Result<Self> {
-        let menu = Menu::new();
-        let labels = Labels::new(&host.prefs.borrow().lang);
-        let mut items = vec![];
-        let mut ids = vec![];
-        for (key, action) in ACTIONS {
-            let item = MenuItem::new(labels.get(key), true, None);
-            menu.append(&item)?;
-            ids.push((item.id().clone(), action));
-            items.push(item);
-        }
-        let icon = TrayIconBuilder::new()
-            .with_icon(icon()?)
-            .with_tooltip("Codex Report")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(!cfg!(windows))
-            .build()?;
-        let tx = host.sender.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == event.id) {
-                let _ = tx.try_send(*cmd);
-            }
-        }));
-        let tx = host.sender.clone();
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if cfg!(windows)
-                && matches!(
-                    event,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                )
-            {
-                let _ = tx.try_send(Command::Quick);
-            }
-        }));
-        Ok(Self { _icon: icon, items })
-    }
-    fn relabel(&self, lang: &str) {
-        let labels = Labels::new(lang);
-        for (item, (name, _)) in self.items.iter().zip(ACTIONS) {
-            item.set_text(labels.get(name));
-        }
     }
 }
 
@@ -196,7 +120,7 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
             sender: tx,
         };
         let tray = if tray {
-            Tray::new(&host)
+            Tray::new(&host, cx)
                 .map_err(|err| eprintln!("Tray: {err}"))
                 .ok()
         } else {
@@ -215,8 +139,22 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
         }
         cx.spawn(async move |cx| {
             let mut handles: [Option<(AnyWindowHandle, WeakEntity<Board>)>; 2] = [None, None];
+            #[cfg(windows)]
+            let mut tray = tray;
             while let Ok(cmd) = rx.recv().await {
+                #[cfg(windows)]
+                if matches!(cmd, Command::Open | Command::Quick)
+                    && let Some(tray) = &mut tray
+                {
+                    cx.update(|cx| tray.dismiss(cx));
+                }
                 match cmd {
+                    #[cfg(windows)]
+                    Command::TrayMenu(rect) => {
+                        if let Some(tray) = &mut tray {
+                            tray.show_menu(rect, &host, cx).await;
+                        }
+                    }
                     Command::Quit | Command::Restart => {
                         should_restart.set(matches!(cmd, Command::Restart));
                         cx.update(|cx| cx.quit());

@@ -17,6 +17,17 @@ pub fn row() -> Div {
 pub fn col() -> Div {
     div().flex().flex_col()
 }
+pub fn app_mark() -> Div {
+    row()
+        .size(px(30.))
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(0x2869d4))
+        .gap(px(3.))
+        .children(
+            [8., 16., 11.].map(|h| div().w(px(3.)).h(px(h)).bg(gpui_kit::white()).rounded_sm()),
+        )
+}
 pub fn accent(cx: &App) -> Hsla {
     if cx.theme().is_dark() {
         rgb(0x81b4ff).into()
@@ -136,17 +147,7 @@ impl Board {
                     .gap_2()
                     .h(px(54.))
                     .mb_2()
-                    .child(
-                        row()
-                            .size(px(30.))
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(0x2869d4))
-                            .gap(px(3.))
-                            .children([8., 16., 11.].map(|h| {
-                                div().w(px(3.)).h(px(h)).bg(gpui_kit::white()).rounded_sm()
-                            })),
-                    )
+                    .child(app_mark())
                     .child(title("Codex Report")),
             );
         for (i, page) in Page::ALL.into_iter().enumerate() {
