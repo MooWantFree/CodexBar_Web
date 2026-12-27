@@ -2,13 +2,18 @@
 //! The delegate owns a projection of the result, not a database connection.
 use crate::{Board, model::*, view::*};
 use gpui_kit::{
-    component::{ActiveTheme, table::*, tooltip::Tooltip},
+    component::{ActiveTheme, Sizable, table::*, tooltip::Tooltip},
     prelude::FluentBuilder,
     *,
 };
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap};
+use std::{cell::RefCell, cmp::Ordering, collections::HashMap, sync::LazyLock};
 
-#[derive(Clone)]
+mod appearance;
+mod controls;
+use appearance::*;
+pub use appearance::{Tone, apply_table_theme};
+
+#[derive(Clone, PartialEq)]
 pub enum Pick {
     Project(String),
     Session(String, bool),
@@ -21,6 +26,7 @@ pub struct Cell {
     pub text: String,
     pub hint: String,
     pub value: Option<f64>,
+    decoration: Decoration,
 }
 impl From<String> for Cell {
     fn from(s: String) -> Self {
@@ -28,10 +34,37 @@ impl From<String> for Cell {
             text: s,
             hint: String::new(),
             value: None,
+            decoration: Decoration::Plain,
         }
     }
 }
 impl Cell {
+    pub fn badge(mut self, tone: Tone) -> Self {
+        self.decoration = Decoration::Badge(tone);
+        self
+    }
+    pub fn swatch(mut self, color: Hsla) -> Self {
+        self.decoration = Decoration::Swatch(color);
+        self
+    }
+    pub fn secondary(mut self, caption: String) -> Self {
+        if !caption.is_empty() && caption != self.text {
+            self.decoration = Decoration::Secondary(caption);
+        }
+        self
+    }
+    pub fn partial(mut self, amount: Option<String>) -> Self {
+        if let Some(amount) = amount {
+            self.decoration = Decoration::Partial(amount);
+        }
+        self
+    }
+    fn accessible_text(&self) -> String {
+        match &self.decoration {
+            Decoration::Secondary(s) => format!("{}   {s}", self.text),
+            _ => self.text.clone(),
+        }
+    }
     pub fn number(mut self, v: Option<f64>) -> Self {
         self.value = v;
         self
@@ -46,7 +79,7 @@ pub struct Row {
     pub cells: Vec<Cell>,
     pub pick: Option<Pick>,
     pub expand: Option<(String, bool)>,
-    pub member: bool,
+    pub depth: usize,
 }
 impl Row {
     pub fn new(cells: Vec<Cell>) -> Self {
@@ -69,14 +102,56 @@ struct Grid {
     rows: Vec<Row>,
     owner: WeakEntity<Board>,
     empty: String,
+    short_amount: SharedString,
+    active: Option<Pick>,
+    sorting: Option<(usize, bool)>,
+    preferred: Option<Vec<f32>>,
+    viewport: Pixels,
+    partial_prices: bool,
 }
 impl Grid {
+    fn fit_viewport(&mut self, width: Pixels) -> bool {
+        self.viewport = width;
+        let Some(preferred) = &self.preferred else {
+            return false;
+        };
+        let Some(first) = self.columns.first() else {
+            return false;
+        };
+        let widths = fit_widths(preferred, f32::from(width), f32::from(first.max_width));
+        let mut changed = false;
+        for (column, width) in self.columns.iter_mut().zip(widths) {
+            changed |= column.width != px(width);
+            column.width = px(width);
+        }
+        changed
+    }
+    fn toggle_order(
+        table: &mut TableState<Self>,
+        col: usize,
+        w: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        let desc = grid.sorting != Some((col, true));
+        grid.perform_sort(
+            col,
+            if desc {
+                ColumnSort::Descending
+            } else {
+                ColumnSort::Ascending
+            },
+            w,
+            cx,
+        );
+        table.refresh(cx);
+    }
     fn sort(&mut self, col: usize, desc: bool) {
         let i = self.indices[col];
         // Sort the parent groups as a unit, keeping all descendants in tree order.
         let mut groups: Vec<Vec<Row>> = vec![];
         for row in self.rows.drain(..) {
-            if !row.member || groups.is_empty() {
+            if row.depth == 0 || groups.is_empty() {
                 groups.push(vec![]);
             }
             groups.last_mut().unwrap().push(row);
@@ -107,7 +182,11 @@ impl Grid {
                 &self
                     .indices
                     .iter()
-                    .map(|i| row.cells[*i].text.replace(['\r', '\n', '\t'], " "))
+                    .map(|i| {
+                        row.cells[*i]
+                            .accessible_text()
+                            .replace(['\r', '\n', '\t'], " ")
+                    })
                     .collect::<Vec<_>>()
                     .join("\t"),
             );
@@ -126,7 +205,7 @@ impl TableDelegate for Grid {
         self.columns[i].clone()
     }
     fn cell_text(&self, r: usize, c: usize, _: &App) -> String {
-        self.rows[r].cells[self.indices[c]].text.clone()
+        self.rows[r].cells[self.indices[c]].accessible_text()
     }
     fn row_key(&self, r: usize, _: &App) -> Option<component::SelectionKey> {
         let id = match self.rows[r].pick.as_ref()? {
@@ -137,6 +216,41 @@ impl TableDelegate for Grid {
         };
         Some(SharedString::from(id).into())
     }
+    fn cell_label(&self, r: usize, c: usize, _: &App) -> Option<SharedString> {
+        Some(self.rows[r].cells[self.indices[c]].accessible_text().into())
+    }
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div().w_0()
+    }
+    fn render_tr(
+        &mut self,
+        r: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let selected = self.active_row(r);
+        div()
+            .id(("report-row", r))
+            .bg(if selected { subtle(cx) } else { surface(cx) })
+            .border_color(rule(cx))
+            .when(self.rows[r].pick.is_some(), |d| d.cursor_pointer())
+            .when(selected, |d| {
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.))
+                        .bottom(px(7.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(accent(cx)),
+                )
+            })
+    }
     fn render_th(
         &mut self,
         i: usize,
@@ -144,23 +258,82 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let name = self.columns[i].name.clone();
-        let label = div()
-            .w_full()
-            .truncate()
-            .text_color(cx.theme().muted_foreground)
-            .child(name.clone());
-        hint(("header", i), label, name.to_string())
+        let clipped = f32::from(self.columns[i].width) < estimate_text(&name) + 42.;
+        let caption = if clipped && self.keys[i] == "api_usd_known" {
+            self.short_amount.clone()
+        } else {
+            name.clone()
+        };
+        let sortable = self.columns[i].sort.is_some();
+        let selected = self.sorting.filter(|(c, _)| *c == i).map(|(_, d)| d);
+        let right = numeric(self.keys[i]);
+        let color = if selected.is_some() {
+            accent(cx)
+        } else {
+            muted(cx)
+        };
+        let arrow = match selected {
+            Some(true) => "arrow-down",
+            Some(false) => "arrow-up",
+            None => "chevrons-up-down",
+        };
+        let sort_icon = || {
+            div()
+                .flex_shrink_0()
+                .when(selected.is_none(), |d| {
+                    d.opacity(0.).group_hover("heading", |s| s.opacity(1.))
+                })
+                .child(glyph(arrow, 13., color))
+        };
+        let border = accent(cx);
+        let label = row()
+            .id(("sort", i))
+            .group("heading")
+            .size_full()
+            .min_w_0()
+            .gap_1()
+            .text_color(color)
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(right, |d| d.justify_end())
+            .when(sortable && right, |d| d.child(sort_icon()))
+            .child(div().min_w_0().truncate().child(caption))
+            .when(sortable && !right, |d| d.child(sort_icon()));
+        label
+            .when(sortable, |d| {
+                d.cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .focusable()
+                    .tab_index(0)
+                    .focus_visible(move |s| s.border_b_2().border_color(border))
+                    .hover(move |s| s.text_color(border))
+                    .on_click(cx.listener(move |table, _, w, cx| {
+                        cx.stop_propagation();
+                        Grid::toggle_order(table, i, w, cx);
+                    }))
+                    .on_key_down(cx.listener(move |table, e: &KeyDownEvent, w, cx| {
+                        if matches!(e.keystroke.key.as_str(), "space" | "enter") {
+                            cx.stop_propagation();
+                            Grid::toggle_order(table, i, w, cx);
+                        }
+                    }))
+            })
+            .when(clipped, |d| {
+                d.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
+            })
     }
     fn render_empty(
         &mut self,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div()
+        row()
             .size_full()
-            .flex()
             .justify_center()
-            .items_center()
+            .gap_2()
+            .text_color(muted(cx))
+            .child(glyph("table-2", 16., muted(cx)))
             .child(self.empty.clone())
     }
     fn perform_sort(
@@ -171,6 +344,7 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) {
         let desc = !matches!(sort, ColumnSort::Ascending);
+        self.sorting = Some((c, desc));
         let name = self.name;
         let field = self.keys[c];
         let owner = self.owner.clone();
@@ -197,69 +371,74 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let row = &self.rows[r];
-        let cell = &row.cells[self.indices[c]];
-        let hint = if cell.hint.is_empty() {
-            cell.text.clone()
-        } else {
-            cell.hint.clone()
-        };
+        let item = &self.rows[r];
+        let cell = &item.cells[self.indices[c]];
         let mut line = div()
             .id(("value", c))
             .flex()
-            .w_full()
+            .size_full()
             .items_center()
-            .gap_1()
-            .text_size(px(13.));
-        if c == 0 {
-            if let Some((key, expanded)) = &row.expand {
+            .min_w_0();
+        if c == 0 && self.name == "sessions" {
+            if let Some((key, expanded)) = &item.expand {
                 let key = key.clone();
                 let owner = self.owner.clone();
+                let icon = if *expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                };
+                let bg = accent(cx).opacity(0.10);
                 line = line.child(
-                    div()
+                    row()
                         .id(("expand", r))
-                        .w(px(22.))
+                        .size(px(24.))
+                        .ml(px(-5.))
+                        .mr(px(3.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded_md()
                         .cursor_pointer()
-                        .text_color(cx.theme().primary)
-                        .child(if *expanded { "▾" } else { "▸" })
+                        .hover(move |d| d.bg(bg))
+                        .child(glyph(icon, 15., muted(cx)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            let _ = owner.update(cx, |v, cx| {
-                                if !v.expanded.remove(&key) {
-                                    v.expanded.insert(key.clone());
-                                }
-                                let table = v.tables.inner.borrow().get("sessions").cloned();
-                                if let Some(table) = table {
-                                    table.update(cx, |state, cx| {
-                                        let grid = state.delegate_mut();
-                                        grid.rows = v.sessions();
-                                        if let Some((field, desc)) =
-                                            v.tables.orders.borrow().get("sessions")
-                                            && let Some(col) =
-                                                grid.keys.iter().position(|k| k == field)
-                                        {
-                                            grid.sort(col, *desc);
-                                        }
-                                        state.refresh(cx);
-                                    });
-                                }
-                                cx.notify();
-                            });
+                            let _ = owner.update(cx, |v, cx| v.toggle_session(&key, cx));
                         }),
                 );
+            } else if item.depth > 0 {
+                line = line.child(
+                    row()
+                        .ml(px(item.depth.min(5) as f32 * 12.))
+                        .mr_2()
+                        .child(glyph("corner-down-right", 14., muted(cx))),
+                );
+            } else {
+                line = line.child(div().w(px(22.)).flex_shrink_0());
             }
-            if row.pick.is_some() {
-                line = line
-                    .cursor_pointer()
-                    .text_color(cx.theme().primary)
-                    .font_weight(FontWeight::MEDIUM);
-            }
-        } else if cell.value.is_some() {
-            line = line.justify_end();
         }
-        line.child(div().min_w_0().truncate().child(cell.text.clone()))
-            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+        let full = cell.accessible_text();
+        let clipped = estimate_text(&cell.text)
+            + if c == 0 || shows_meter(self.keys[c]) {
+                70.
+            } else {
+                32.
+            }
+            > f32::from(self.columns[c].width);
+        let tooltip = if matches!(cell.decoration, Decoration::Partial(_)) {
+            format!("{full}\n{}", cell.hint)
+        } else if !cell.hint.is_empty() && (cell.hint != full || clipped) {
+            cell.hint.clone()
+        } else if clipped || matches!(cell.decoration, Decoration::Secondary(_)) {
+            full
+        } else {
+            String::new()
+        };
+        line.child(self.cell_body(r, c, cx))
+            .when(!tooltip.is_empty(), |d| {
+                d.tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+            })
     }
 }
 pub struct Tables {
@@ -287,6 +466,36 @@ impl Tables {
     }
 }
 impl Board {
+    fn active_pick(&self, name: &str) -> Option<Pick> {
+        match name {
+            "sessions" => self
+                .session
+                .as_ref()
+                .map(|(id, own)| Pick::Session(id.clone(), *own)),
+            "projects" => self.project.clone().map(Pick::Project),
+            "prices" => self.editing.clone().map(Pick::Price),
+            "resetList" => self.selected_reset.map(Pick::Reset),
+            "history" => self.cycle.map(Pick::Cycle),
+            _ => None,
+        }
+    }
+    fn toggle_session(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.into());
+        }
+        if let Some(table) = self.tables.inner.borrow().get("sessions").cloned() {
+            table.update(cx, |state, cx| {
+                let grid = state.delegate_mut();
+                grid.rows = self.sessions();
+                if let Some((col, desc)) = grid.sorting {
+                    grid.sort(col, desc);
+                }
+                state.refresh(cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub fn pick(&mut self, pick: Pick, w: &mut Window, cx: &mut Context<Self>) {
         match pick {
             Pick::Session(k, own) => {
@@ -314,6 +523,170 @@ impl Board {
         }
         cx.notify();
     }
+    fn grid_model(
+        &self,
+        name: &'static str,
+        spec: &[Spec],
+        rows: Vec<Row>,
+        cx: &Context<Self>,
+    ) -> Grid {
+        let mut grid = Grid {
+            name,
+            columns: vec![],
+            indices: vec![],
+            keys: vec![],
+            rows,
+            owner: cx.weak_entity(),
+            empty: self.t("noData"),
+            short_amount: self.t("tableAmount").into(),
+            active: self.active_pick(name),
+            sorting: None,
+            preferred: None,
+            viewport: px(0.),
+            partial_prices: false,
+        };
+        for i in display_order(name, spec) {
+            let (key, label, default) = spec[i];
+            if i > 0
+                && self
+                    .prefs
+                    .hidden
+                    .get(name)
+                    .is_some_and(|set| set.contains(key))
+            {
+                continue;
+            }
+            let width = self
+                .prefs
+                .widths
+                .get(name)
+                .and_then(|list| list.get(i))
+                .copied()
+                .unwrap_or(default)
+                .max(60.);
+            let mut column = Column::new(key, self.t(label))
+                .width(px(width))
+                .paddings(Edges {
+                    top: px(0.),
+                    bottom: px(0.),
+                    left: px(if i == 0 { 15. } else { 10. }),
+                    right: px(12.),
+                })
+                .min_width(px(60.))
+                .resizable(true)
+                .movable(false);
+            if i == 0 {
+                column = column.fixed_left().max_width(px(
+                    if name == "sessions" || name == "projects" {
+                        260.
+                    } else {
+                        360.
+                    },
+                ));
+            } else if numeric(key) {
+                column = column.text_right();
+            }
+            if name != "requests" || key != "model" {
+                column = column.sortable();
+                let selected = if name == "requests" {
+                    (key == self.request_sort.0).then_some(self.request_sort.1)
+                } else {
+                    self.tables
+                        .orders
+                        .borrow()
+                        .get(name)
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, d)| *d)
+                };
+                if let Some(desc) = selected {
+                    grid.sorting = Some((grid.columns.len(), desc));
+                    column = if desc {
+                        column.descending()
+                    } else {
+                        column.ascending()
+                    };
+                }
+            }
+            grid.columns.push(column);
+            grid.indices.push(i);
+            grid.keys.push(key);
+        }
+        if !self.prefs.widths.contains_key(name) {
+            grid.preferred = Some(
+                grid.columns
+                    .iter()
+                    .map(|col| f32::from(col.width))
+                    .collect(),
+            );
+        }
+        grid.partial_prices = name == "ledger"
+            && grid.indices.iter().any(|index| {
+                spec[*index].0 == "api_usd_known"
+                    && grid
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r.cells[*index].decoration, Decoration::Partial(_)))
+            });
+        if name != "requests"
+            && let Some((c, d)) = grid.sorting
+        {
+            grid.sort(c, d);
+        }
+
+        grid
+    }
+
+    fn create_table(
+        &self,
+        grid: Grid,
+        spec: &[Spec],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TableState<Grid>> {
+        let name = grid.name;
+        let table = cx.new(|cx| {
+            TableState::new(grid, w, cx)
+                .row_selectable(true)
+                .col_selectable(false)
+                .sortable(false)
+        });
+        let defaults: Vec<f32> = spec.iter().map(|x| x.2).collect();
+        cx.subscribe_in(&table, w, move |view, table, event: &TableEvent, w, cx| {
+            let grid = table.read(cx).delegate();
+            match event {
+                TableEvent::SelectRow(i) => {
+                    if let Some(p) = grid.rows.get(*i).and_then(|r| r.pick.clone()) {
+                        view.pick(p, w, cx);
+                    }
+                }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    let list = view
+                        .prefs
+                        .widths
+                        .entry(name.into())
+                        .or_insert_with(|| defaults.clone());
+                    for (i, width) in grid.indices.iter().zip(widths) {
+                        if let Some(x) = list.get_mut(*i) {
+                            *x = f32::from(*width);
+                        }
+                    }
+                    table.update(cx, |state, _| {
+                        state.delegate_mut().preferred = None;
+                        for (col, width) in state.delegate_mut().columns.iter_mut().zip(widths) {
+                            col.width = *width;
+                        }
+                    });
+                    view.save();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        })
+        .detach();
+
+        table
+    }
+
     pub fn grid(
         &self,
         name: &'static str,
@@ -330,170 +703,221 @@ impl Board {
             .borrow_mut()
             .entry(name)
             .or_insert_with(|| {
-                let mut grid = Grid {
-                    name,
-                    columns: vec![],
-                    indices: vec![],
-                    keys: vec![],
-                    rows: make(),
-                    owner: cx.weak_entity(),
-                    empty: self.t("noData"),
-                };
-                let mut sort = None;
-                for (i, &(key, label, default)) in spec.iter().enumerate() {
-                    if i > 0
-                        && self
-                            .prefs
-                            .hidden
-                            .get(name)
-                            .is_some_and(|set| set.contains(key))
-                    {
-                        continue;
-                    }
-                    let width = self
-                        .prefs
-                        .widths
-                        .get(name)
-                        .and_then(|list| list.get(i))
-                        .copied()
-                        .unwrap_or(default)
-                        .max(70.);
-                    let mut column = Column::new(key, self.t(label))
-                        .width(px(width))
-                        .resizable(true)
-                        .movable(false);
-                    if i == 0 {
-                        column = column.fixed_left();
-                    }
-                    if name != "requests" || key != "model" {
-                        column = column.sortable();
-                        let selected = if name == "requests" {
-                            (key == self.request_sort.0).then_some(self.request_sort.1)
-                        } else {
-                            self.tables
-                                .orders
-                                .borrow()
-                                .get(name)
-                                .filter(|(k, _)| *k == key)
-                                .map(|(_, d)| *d)
-                        };
-                        if let Some(desc) = selected {
-                            column = if desc {
-                                column.descending()
-                            } else {
-                                column.ascending()
-                            };
-                            if name != "requests" {
-                                sort = Some((grid.columns.len(), desc));
-                            }
-                        }
-                    }
-                    grid.columns.push(column);
-                    grid.indices.push(i);
-                    grid.keys.push(key);
-                }
-                if let Some((c, d)) = sort {
-                    grid.sort(c, d);
-                }
-                let table = cx.new(|cx| {
-                    TableState::new(grid, w, cx)
-                        .row_selectable(true)
-                        .sortable(true)
-                });
-                let defaults: Vec<f32> = spec.iter().map(|x| x.2).collect();
-                cx.subscribe_in(&table, w, move |view, table, event: &TableEvent, w, cx| {
-                    let grid = table.read(cx).delegate();
-                    match event {
-                        TableEvent::SelectRow(i) => {
-                            if let Some(p) = grid.rows.get(*i).and_then(|r| r.pick.clone()) {
-                                view.pick(p, w, cx);
-                            }
-                        }
-                        TableEvent::ColumnWidthsChanged(widths) => {
-                            let list = view
-                                .prefs
-                                .widths
-                                .entry(name.into())
-                                .or_insert_with(|| defaults.clone());
-                            for (i, width) in grid.indices.iter().zip(widths) {
-                                if let Some(x) = list.get_mut(*i) {
-                                    *x = f32::from(*width);
-                                }
-                            }
-                            view.save();
-                        }
-                        _ => {}
-                    }
-                })
-                .detach();
-                table
+                let grid = self.grid_model(name, spec, make(), cx);
+                self.create_table(grid, spec, w, cx)
             })
             .clone();
-        let n = entity.read(cx).delegate().rows.len();
-        let mut top = row().justify_between().gap_1().child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("{title}  ·  {n}")),
-        );
-        let selected = self.columns.as_deref() == Some(name);
-        top = top.child(
-            row()
-                .gap_1()
-                .child(btn(
-                    format!("cols-{name}"),
-                    self.t("columns"),
-                    selected,
-                    cx,
-                    move |v, _, _| {
-                        v.columns = if selected { None } else { Some(name.into()) };
-                    },
-                ))
-                .child(btn(
-                    format!("copy-{name}"),
-                    self.t("copy"),
-                    false,
-                    cx,
-                    move |v, _, cx| {
-                        let text = v.tables.inner.borrow()[name].read(cx).delegate().copy();
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        v.notice = v.t("copied");
-                    },
-                )),
-        );
-        let mut out = col().w_full().min_w_0().gap_2().child(top);
-        if selected {
-            let mut strip = row().gap_1().flex_wrap();
-            for &(key, label, _) in spec.iter().skip(1) {
-                let on = !self
-                    .prefs
-                    .hidden
-                    .get(name)
-                    .is_some_and(|set| set.contains(key));
-                strip = strip.child(btn(
-                    format!("show-{name}-{key}"),
-                    self.t(label),
-                    on,
-                    cx,
-                    move |v, _, _| {
-                        let hidden = v.prefs.hidden.entry(name.into()).or_default();
-                        if !hidden.remove(key) {
-                            hidden.insert(key.into());
-                        }
-                        v.tables.clear(name);
-                        v.save();
-                    },
-                ));
-            }
-            out = out.child(strip)
+        let active = self.active_pick(name);
+        if entity.read(cx).delegate().active != active {
+            entity.update(cx, |state, cx| {
+                let grid = state.delegate_mut();
+                grid.active = active;
+                if state
+                    .selected_row()
+                    .is_some_and(|r| !state.delegate().active_row(r))
+                {
+                    state.clear_selection(cx);
+                }
+                cx.notify();
+            });
         }
-        let container = div()
+        let n = entity.read(cx).delegate().rows.len();
+        let selected = self.columns.as_deref() == Some(name);
+        let embedded = matches!(name, "history" | "readings" | "resetList");
+
+        let top = self.grid_toolbar(&entity, &title, embedded, w, cx);
+        static FIGURES: LazyLock<FontFeatures> =
+            LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+        let mut out = col()
+            .w_full()
+            .min_w_0()
+            .font_features(FIGURES.clone())
+            .when(!embedded, |d| {
+                d.bg(surface(cx))
+                    .border_1()
+                    .border_color(edge(cx))
+                    .rounded_xl()
+                    .overflow_hidden()
+            })
+            .child(top);
+        if selected {
+            out = out.child(self.column_picker(name, spec, embedded, cx));
+        }
+        let row_height = row_height(name);
+        let natural = HEADER_HEIGHT
+            + if n == 0 {
+                88.
+            } else {
+                (n as f32) * row_height + 5.
+            };
+        let body = div()
             .w_full()
             .min_h_0()
-            .when(height > 0., |d| d.h(px(height)).flex_shrink_0())
-            .when(height <= 0., |d| d.flex_1());
-        out.when(height <= 0., |d| d.flex_1().min_h_0())
-            .child(container.child(DataTable::new(&entity).stripe(true).bordered(true)))
+            .overflow_hidden()
+            .when(embedded, |d| d.rounded_lg())
+            .when(height > 0., |d| {
+                d.h(px(natural.min(height))).flex_shrink_0()
+            })
+            .when(height <= 0., |d| d.flex_initial().h(px(natural)));
+        let table = DataTable::new(&entity)
+            .accessibility_label(title)
+            .accessibility_id(name)
+            .with_size(component::Size::Size(px(row_height)))
+            .header_row_height(px(HEADER_HEIGHT))
+            .scrollbar_mode(component::scroll::ScrollbarMode::Hover)
+            .stripe(false)
+            .bordered(false)
+            .fixed_cols_border(false);
+        let body = body.on_children_prepainted(move |bounds, _, cx| {
+            let Some(width) = bounds.first().map(|b| b.size.width) else {
+                return;
+            };
+            let grid = entity.read(cx).delegate();
+            if width < px(200.) || grid.viewport == width || grid.preferred.is_none() {
+                return;
+            }
+            let table = entity.downgrade();
+            cx.defer(move |cx| {
+                let _ = table.update(cx, |state, cx| {
+                    if state.delegate_mut().fit_viewport(width) {
+                        state.refresh(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        });
+        out.when(height <= 0., |d| d.flex_initial().min_h_0())
+            .when(height > 0., |d| d.flex_shrink_0())
+            .child(body.child(table))
+    }
+}
+
+// Only show a redundant text tooltip when a cell may have been elided.
+fn estimate_text(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.5 } else { 14. })
+        .sum()
+}
+
+// Fit a whole number of columns at the leading edge. The remaining ones
+// keep their natural widths and are reachable by horizontal scrolling.
+fn fit_widths(base: &[f32], viewport: f32, first_max: f32) -> Vec<f32> {
+    let mut widths = base.to_vec();
+    let available = viewport.floor();
+    let mut used = 0.;
+    let mut visible = 0;
+    for &width in base {
+        if visible >= 2 && used + width > available {
+            break;
+        }
+        used += width;
+        visible += 1;
+    }
+    if visible == 0 {
+        return widths;
+    }
+    let mut remaining = available;
+    for (i, width) in widths[..visible].iter_mut().enumerate() {
+        let desired = (remaining * *width / used).round();
+        used -= *width;
+        *width = desired.clamp(60., if i == 0 { first_max } else { 1200. });
+        remaining -= *width;
+    }
+    widths
+}
+
+// Keep the persisted column widths indexed by the original schema, even
+// when the table prioritizes different fields in the visible pane.
+fn display_order(name: &str, spec: &[Spec]) -> Vec<usize> {
+    let priority: &[&str] = match name {
+        "ledger" | "projectDays" => &[
+            "key",
+            "total_tokens",
+            "api_usd_known",
+            "calls",
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "price_coverage_percent",
+        ],
+        "models" => &[
+            "model",
+            "api_usd_known",
+            "calls",
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "output_tokens_per_second",
+        ],
+        "requests" => &["timestamp", "model", "api_usd_known", "service_tier"],
+        _ => &[],
+    };
+    let mut indices: Vec<_> = (0..spec.len()).collect();
+    indices.sort_by_key(|i| {
+        priority
+            .iter()
+            .position(|k| *k == spec[*i].0)
+            .unwrap_or(usize::MAX)
+    });
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, display_order, fit_widths, shows_meter};
+
+    #[test]
+    fn split_pane_fits_title_and_amount_without_squeezing_other_columns() {
+        let base = [235., 135., 125., 82.];
+        for width in [292., 319., 393.5] {
+            let fitted = fit_widths(&base, width, 260.);
+            assert_eq!(fitted[0] + fitted[1], width.floor());
+            assert!(fitted[0] <= 260.);
+            assert!(fitted[1] >= 100.);
+            assert_eq!(fitted[2..], base[2..]);
+        }
+        let wide = fit_widths(&base, 610., 260.);
+        assert_eq!(wide.iter().sum::<f32>(), 610.);
+    }
+
+    #[test]
+    fn ledger_fits_complete_columns_and_caps_the_frozen_column() {
+        let base = [145., 125., 135., 82., 125., 118., 103., 120., 98.];
+        let fitted = fit_widths(&base, 1033., 360.);
+        assert_eq!(fitted[..8].iter().sum::<f32>(), 1033.);
+        assert_eq!(fitted[8], base[8]);
+        assert_eq!(fit_widths(&base[..1], 1033., 360.), [360.]);
+        assert!(fit_widths(&[], 1033., 360.).is_empty());
+    }
+
+    #[test]
+    fn display_order_refers_back_to_saved_schema_indices() {
+        let spec = [
+            "key",
+            "input_tokens",
+            "calls",
+            "api_usd_known",
+            "total_tokens",
+            "custom",
+        ]
+        .map(|k| (k, k, 120.));
+        assert_eq!(display_order("ledger", &spec), [0, 4, 3, 2, 1, 5]);
+        assert_eq!(display_order("sessions", &spec), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn copied_labels_keep_subtitles_and_partial_price_warnings() {
+        let session = Cell::from("Session".to_owned()).secondary("Project".to_owned());
+        assert_eq!(session.accessible_text(), "Session   Project");
+        let price = Cell::from("$1.5000 + 未知".to_owned()).partial(Some("$1.5000".into()));
+        assert_eq!(price.accessible_text(), "$1.5000 + 未知");
+    }
+
+    #[test]
+    fn cost_per_percent_is_an_amount() {
+        assert!(!shows_meter("per_percent"));
+        assert!(shows_meter("used_percent"));
+        assert!(shows_meter("price_coverage_percent"));
     }
 }

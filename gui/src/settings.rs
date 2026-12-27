@@ -140,16 +140,16 @@ impl Board {
                         .unwrap_or_else(|| count(field));
                     cells.push(Cell::from(label).number(number));
                 }
-                let status = if !v["override"].is_null() {
-                    self.t("pricing:manualOverride")
+                let (status, tone) = if !v["override"].is_null() {
+                    (self.t("pricing:manualOverride"), Tone::Blue)
                 } else if v["official"].is_null() {
-                    self.t("unpriced")
+                    (self.t("unpriced"), Tone::Amber)
                 } else if v["source"] == "models_dev" {
-                    "models.dev".into()
+                    ("models.dev".into(), Tone::Green)
                 } else {
-                    self.t("cachedBuiltIn")
+                    (self.t("cachedBuiltIn"), Tone::Green)
                 };
-                cells.push(status.into());
+                cells.push(Cell::from(status).badge(tone));
                 Row::new(cells).action(Pick::Price(id.into()))
             })
             .collect()

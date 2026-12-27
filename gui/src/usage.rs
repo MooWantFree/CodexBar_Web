@@ -52,7 +52,7 @@ const SESSIONS: &[Spec] = &[
     FAST,
 ];
 const PROJECTS: &[Spec] = &[
-    ("project", "project", 170.),
+    ("project", "project", 210.),
     COST,
     TOTAL,
     CALLS,
@@ -64,7 +64,7 @@ const PROJECTS: &[Spec] = &[
     ("price_coverage_percent", "priceCoverage", 120.),
 ];
 const REQUESTS: &[Spec] = &[
-    ("timestamp", "callTime", 176.),
+    ("timestamp", "callTime", 206.),
     ("model", "model", 150.),
     ("service_tier", "tier", 102.),
     INPUT,
@@ -137,12 +137,14 @@ impl Board {
             .map(|&(k, _, _)| {
                 let v = &r[k];
                 match k {
-                    "key" => r["label"]
-                        .as_str()
-                        .or_else(|| v.as_str())
-                        .unwrap_or("—")
-                        .to_owned()
-                        .into(),
+                    "key" => Cell::from(
+                        r["label"]
+                            .as_str()
+                            .or_else(|| v.as_str())
+                            .unwrap_or("—")
+                            .to_owned(),
+                    )
+                    .number(stamp(v).map(|d| d.timestamp() as f64)),
                     "title" => {
                         let name = self.session_title(r);
                         let projects = names(r, "project_entries");
@@ -157,23 +159,28 @@ impl Board {
                         } else if r["parent_unknown"] == true {
                             extra.push(self.t("subagentParentUnknown"))
                         }
-                        Cell::from(format!("{name}   {projects}")).note(extra.join("\n"))
+                        Cell::from(name).secondary(projects).note(extra.join("\n"))
                     }
-                    "project" => Cell::from(display(r)).note(txt(&r["path"]).into()),
-                    "model" => display(r).into(),
+                    "project" => Cell::from(display(r))
+                        .secondary(txt(&r["path"]).into())
+                        .note(txt(&r["path"]).into()),
+                    "model" => Cell::from(display(r)).swatch(palette(
+                        r["model_id"].as_str().unwrap_or_else(|| model_id(r)),
+                    )),
                     "models" => names(r, "model_entries").into(),
                     "timestamp" | "last_activity" => Cell::from(self.date(v))
                         .number(stamp(v).map(|d| d.timestamp_millis() as f64)),
-                    "service_tier" => self
-                        .t(match txt(v) {
-                            "priority" => "fast",
-                            "standard" => "standard",
-                            _ => "unknown",
-                        })
-                        .into(),
+                    "service_tier" => {
+                        let (label, tone) = match txt(v) {
+                            "priority" => ("fast", Tone::Blue),
+                            "standard" => ("standard", Tone::Green),
+                            _ => ("unknown", Tone::Muted),
+                        };
+                        Cell::from(self.t(label)).badge(tone)
+                    }
                     "price_snapshot" => {
                         if v.is_null() {
-                            return self.t("noSnapshot").into();
+                            return Cell::from(self.t("noSnapshot")).badge(Tone::Muted);
                         }
                         let source = match txt(&v["source"]) {
                             "override" => "usage:manualOverride",
@@ -187,6 +194,11 @@ impl Board {
                         } else {
                             "priceSavedAtTheTime"
                         }))
+                        .badge(if v["inferred"] == true {
+                            Tone::Muted
+                        } else {
+                            Tone::Green
+                        })
                         .note(format!(
                             "{} · {}\n{}",
                             self.t(source),
@@ -236,7 +248,13 @@ impl Board {
                         } else {
                             "unknown_price_calls"
                         }];
-                        let mut notes = vec![money(v)];
+                        let known = v.as_f64().filter(|_| !missing(r, k));
+                        let partial = known.is_some() && num(unknown) > 0.;
+                        let mut notes = if partial || known.is_none() {
+                            vec![]
+                        } else {
+                            vec![money(v)]
+                        };
                         if fast {
                             notes.push(self.t("fastSurchargeDescription"))
                         }
@@ -279,7 +297,8 @@ impl Board {
                             ));
                         }
                         Cell::from(price_label(r, k, &self.t("unknown")))
-                            .number(v.as_f64().filter(|_| !missing(r, k)))
+                            .number(known)
+                            .partial(partial.then(|| money(v)))
                             .note(notes.join("\n"))
                     }
                     _ if k.ends_with("percent") => Cell::from(percent(v)).number(v.as_f64()),
@@ -311,15 +330,15 @@ impl Board {
                     let mut row = self
                         .usage_row(member, SESSIONS)
                         .action(Pick::Session(id.into(), true));
-                    row.member = true;
                     let depth = num(&member["depth"]).clamp(1., 8.) as usize;
+                    row.depth = depth;
                     let title = if id == key {
                         self.labels
                             .fill("self", &[("title", self.session_title(member))])
                     } else {
                         self.session_title(member)
                     };
-                    row.cells[0].text = format!("{}↳ {title}", "    ".repeat(depth));
+                    row.cells[0].text = title;
                     out.push(row);
                 }
             }
@@ -556,7 +575,7 @@ impl Board {
             self.t("usageByModel"),
             MODELS,
             || models.iter().map(|m| self.usage_row(m, MODELS)).collect(),
-            ((models.len() + 2) * 37).clamp(138, 430) as f32,
+            430.,
             w,
             cx,
         );
@@ -564,10 +583,10 @@ impl Board {
             scroller("overview")
                 .child(self.kpis(&data["total"], cx))
                 .child(self.trends(Slot::Summary, cx))
-                .child(panel(cx).child(table)),
+                .child(table),
         )
     }
-    fn export_csv(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn export_csv(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let period = &self.prefs.range;
         let csv = Range::parse(&period.params(), self.tz.name()).and_then(|range| {
             codex_report::csv::export(&range, period.grain(), self.get(Slot::Summary))
@@ -596,33 +615,19 @@ impl Board {
     pub fn ledger(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let hourly = self.prefs.range.hourly;
         let items = rows(self.get(Slot::Summary), self.prefs.range.grain());
-        col()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .child(
-                row().justify_end().child(
-                    btn("export", self.t("exportCsv"), true, cx, |v, w, cx| {
-                        v.export_csv(w, cx)
-                    })
-                    .disabled(
-                        self.get(Slot::Summary).is_null() || self.results.pending(Slot::Export),
-                    ),
-                ),
-            )
-            .child(self.grid(
-                "ledger",
-                self.t(if hourly {
-                    "hourlyLedger"
-                } else {
-                    "dailyLedger"
-                }),
-                DAYS,
-                || items.iter().map(|r| self.usage_row(r, DAYS)).collect(),
-                0.,
-                w,
-                cx,
-            ))
+        self.grid(
+            "ledger",
+            self.t(if hourly {
+                "hourlyLedger"
+            } else {
+                "dailyLedger"
+            }),
+            DAYS,
+            || items.iter().map(|r| self.usage_row(r, DAYS)).collect(),
+            0.,
+            w,
+            cx,
+        )
     }
     pub fn loading(&self, slot: Slot, cx: &App) -> Div {
         panel(cx).child(note(

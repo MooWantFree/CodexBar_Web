@@ -64,6 +64,14 @@ impl Labels {
             ("cancel", "取消", "Cancel", "キャンセル"),
             ("copy", "复制表格", "Copy table", "表をコピー"),
             ("columns", "显示列", "Columns", "表示列"),
+            ("autoWidth", "自动列宽", "Auto width", "列幅を自動調整"),
+            ("tableAmount", "用量等价", "USD equiv.", "ドル換算"),
+            (
+                "partialCost",
+                "部分调用未计价",
+                "Some calls unpriced",
+                "一部の呼び出しは料金不明",
+            ),
             ("copied", "已复制", "Copied", "コピーしました"),
             ("offline", "离线", "Offline", "オフライン"),
             (

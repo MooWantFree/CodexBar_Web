@@ -268,6 +268,7 @@ impl Board {
             "light" => Theme::change(ThemeMode::Light, Some(w), cx),
             _ => Theme::sync_system_appearance(Some(w), cx),
         }
+        crate::grid::apply_table_theme(cx);
     }
     pub fn sync_external(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let prefs = self.host.prefs.borrow().clone();

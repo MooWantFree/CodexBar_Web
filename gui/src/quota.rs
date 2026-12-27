@@ -454,7 +454,11 @@ impl Board {
                                     .to_string()
                                     .into(),
                                 labels.into_iter().collect::<Vec<_>>().join(" · ").into(),
-                                status.into(),
+                                Cell::from(status).badge(if estimated {
+                                    Tone::Amber
+                                } else {
+                                    Tone::Green
+                                }),
                                 desc.into(),
                             ])
                             .action(Pick::Reset(time))
@@ -604,8 +608,8 @@ impl Board {
             ]);
         }
         spec.extend([
-            ("fetched_at", "readTime", 176.),
-            ("used_percent", "usedQuota", 118.),
+            ("fetched_at", "readTime", if detail { 206. } else { 176. }),
+            ("used_percent", "usedQuota", 132.),
         ]);
         spec.extend(measures);
         if !detail {
@@ -657,7 +661,7 @@ impl Board {
                     })
                     .collect()
             },
-            ((rows(data, items).len() + 2) * 37).clamp(140, 390) as f32,
+            390.,
             w,
             cx,
         );
