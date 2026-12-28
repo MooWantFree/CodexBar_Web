@@ -417,7 +417,7 @@ pub fn refresh(c: &mut Connection, _tz: &str, force: bool) -> Result<Value> {
                 let mut names = cat.seen.clone();
                 names.extend(payload["models"].as_object().unwrap().keys().cloned());
                 for name in names {
-                    if !store::valid_name(&name) {
+                    if name == store::AUTO_REVIEW || !store::valid_name(&name) {
                         continue;
                     }
                     if models["openai"]["models"].get(&name).is_none() {

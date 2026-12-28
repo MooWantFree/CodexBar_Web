@@ -248,13 +248,10 @@ impl Grid {
         } else if key == "notes" || cell.text == "—" || cell.value == Some(0.) {
             line = line.text_color(muted(cx));
         }
-        let text = if let Decoration::Partial(amount) = &cell.decoration {
+        if matches!(cell.decoration, Decoration::Partial(_)) {
             line = line.child(glyph("circle-alert", 14., Tone::Amber.colors(cx).0));
-            amount
-        } else {
-            &cell.text
-        };
-        line.child(div().min_w_0().truncate().child(text.to_owned()))
+        }
+        line.child(div().min_w_0().truncate().child(cell.text.clone()))
     }
 }
 

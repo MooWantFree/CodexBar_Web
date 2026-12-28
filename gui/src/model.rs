@@ -325,18 +325,9 @@ pub fn missing(row: &Value, key: &str) -> bool {
 }
 pub fn price_label(row: &Value, key: &str, unknown: &str) -> String {
     if missing(row, key) {
-        return unknown.into();
-    }
-    let unpriced = if key == "fast_surcharge_usd" {
-        "unknown_fast_price_calls"
+        unknown.into()
     } else {
-        "unknown_price_calls"
-    };
-    let label = money(&row[key]);
-    if num(&row[unpriced]) > 0. {
-        format!("{label} + {unknown}")
-    } else {
-        label
+        money(&row[key])
     }
 }
 pub fn price_input(fields: [String; 5]) -> Result<Value> {

@@ -298,7 +298,7 @@ impl Board {
                         }
                         Cell::from(price_label(r, k, &self.t("unknown")))
                             .number(known)
-                            .partial(partial.then(|| money(v)))
+                            .partial(partial.then(|| self.t("partialCost")))
                             .note(notes.join("\n"))
                     }
                     _ if k.ends_with("percent") => Cell::from(percent(v)).number(v.as_f64()),
@@ -530,6 +530,18 @@ impl Board {
                             } else {
                                 price_label(v, key, &view.t("unknown"))
                             };
+                            let tip = if metric != 0
+                                && num(&v["unknown_price_calls"]) > 0.
+                                && !missing(v, key)
+                            {
+                                format!(
+                                    "{amount}\n{} · {}",
+                                    view.t("partialCost"),
+                                    percent(&v["price_coverage_percent"])
+                                )
+                            } else {
+                                amount.clone()
+                            };
                             line = line.child(
                                 row().gap_1().flex_1().min_w_0().child(bar).child(hint(
                                     ("total", metric),
@@ -537,8 +549,8 @@ impl Board {
                                         .w(px(if metric == 0 { 66. } else { 128. }))
                                         .text_right()
                                         .truncate()
-                                        .child(amount.clone()),
-                                    amount,
+                                        .child(amount),
+                                    tip,
                                 )),
                             );
                         }

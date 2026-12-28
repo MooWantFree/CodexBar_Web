@@ -209,8 +209,6 @@ impl Board {
         let partial = unpriced && !missing(total, "api_usd_known");
         let equivalent = if loading {
             "—".to_owned()
-        } else if partial {
-            money(&total["api_usd_known"])
         } else {
             price_label(total, "api_usd_known", &self.t("unknown"))
         };

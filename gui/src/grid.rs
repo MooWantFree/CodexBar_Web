@@ -53,15 +53,16 @@ impl Cell {
         }
         self
     }
-    pub fn partial(mut self, amount: Option<String>) -> Self {
-        if let Some(amount) = amount {
-            self.decoration = Decoration::Partial(amount);
+    pub fn partial(mut self, warning: Option<String>) -> Self {
+        if let Some(warning) = warning {
+            self.decoration = Decoration::Partial(warning);
         }
         self
     }
     fn accessible_text(&self) -> String {
         match &self.decoration {
             Decoration::Secondary(s) => format!("{}   {s}", self.text),
+            Decoration::Partial(warning) => format!("{} ({warning})", self.text),
             _ => self.text.clone(),
         }
     }
@@ -910,8 +911,8 @@ mod tests {
     fn copied_labels_keep_subtitles_and_partial_price_warnings() {
         let session = Cell::from("Session".to_owned()).secondary("Project".to_owned());
         assert_eq!(session.accessible_text(), "Session   Project");
-        let price = Cell::from("$1.5000 + 未知".to_owned()).partial(Some("$1.5000".into()));
-        assert_eq!(price.accessible_text(), "$1.5000 + 未知");
+        let price = Cell::from("$1.5000".to_owned()).partial(Some("部分调用未计价".into()));
+        assert_eq!(price.accessible_text(), "$1.5000 (部分调用未计价)");
     }
 
     #[test]

@@ -88,7 +88,15 @@ fn distinguishes_real_zero_unknown_and_partial_cost() {
     let mut row = json!({"api_usd_known":0,"priced_calls":1,"unknown_price_calls":0});
     assert_eq!(price_label(&row, key, "unknown"), "$0.0000");
     row["unknown_price_calls"] = json!(2);
-    assert_eq!(price_label(&row, key, "unknown"), "$0.0000 + unknown");
+    assert_eq!(price_label(&row, key, "unknown"), "$0.0000");
+    row[key] = json!(1.25);
+    assert_eq!(price_label(&row, key, "unknown"), "$1.2500");
+    row["fast_surcharge_usd"] = json!(0.5);
+    row["unknown_fast_price_calls"] = json!(1);
+    assert_eq!(
+        price_label(&row, "fast_surcharge_usd", "unknown"),
+        "$0.5000"
+    );
     row["priced_calls"] = json!(0);
     assert_eq!(price_label(&row, key, "unknown"), "unknown");
     assert_eq!(count(&json!(123456789)), "123,456,789");

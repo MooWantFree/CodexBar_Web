@@ -7,16 +7,27 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+pub(super) const AUTO_REVIEW: &str = "codex-auto-review";
+
 pub(super) static BUNDLED: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
+    let mut catalog: Value = serde_json::from_str(include_str!(
         "../../../src/codex_token_report/data/pricing.json"
     ))
-    .expect("valid bundled price catalog")
+    .expect("valid bundled price catalog");
+    // Local USD accounting policy. This does not imply a published credit rate.
+    catalog["models"][AUTO_REVIEW] = json!({
+        "display_name": AUTO_REVIEW,
+        "api_usd": {"input":0, "cached_input":0, "cache_write":0, "output":0},
+        "api_fast_multiplier": fast(AUTO_REVIEW),
+        "price_source": "bundled"
+    });
+    catalog
 });
 
 const FAST_VERSION: i64 = 4;
 pub(super) fn fast(model: &str) -> Value {
     match model {
+        AUTO_REVIEW => json!(1.0),
         "gpt-5.5" => json!(2.5),
         "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
         | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" => json!(2.0),
@@ -182,7 +193,7 @@ impl Catalog {
         let mut base = BUNDLED.clone();
         if let Some(rows) = saved["models"].as_object() {
             for (id, entry) in rows {
-                if entry["price_source"] == "models_dev" {
+                if id != AUTO_REVIEW && entry["price_source"] == "models_dev" {
                     base["models"][id] = entry.clone();
                     base["as_of"] = saved["as_of"].clone();
                 }
@@ -200,6 +211,9 @@ impl Catalog {
                     .cloned(),
             );
             for model in names {
+                if model == AUTO_REVIEW {
+                    continue;
+                }
                 if let Ok(parsed) = remote::parse_model(&model, &cache["catalog"]) {
                     apply(&mut base, &model, parsed, &cache["fetched_at"]);
                 }

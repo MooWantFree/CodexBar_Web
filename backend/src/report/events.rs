@@ -215,7 +215,15 @@ impl UnitPrice {
             threshold,
             standard,
             long,
-            subscription,
+            // A free review costs zero even if no subscription Fast rate is available.
+            subscription: if key == store::AUTO_REVIEW
+                && !manual
+                && entry["manual_price_override"] != true
+            {
+                Some(D::ONE)
+            } else {
+                subscription
+            },
             backfill,
             snapshot,
             fallback: !manual
@@ -317,7 +325,14 @@ fn revision(c: &Connection, id: i64) -> Result<Revision> {
         .query_row([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-    let mut payload = serde_json::from_str(&raw)?;
+    let mut payload: Value = serde_json::from_str(&raw)?;
+    // Supply the missing default in memory only. Keep the original revision,
+    // including any explicit price that was pinned to this event.
+    if let Some(models) = payload["models"].as_object_mut() {
+        models
+            .entry(store::AUTO_REVIEW)
+            .or_insert_with(|| store::BUNDLED["models"][store::AUTO_REVIEW].clone());
+    }
     store::repair_fast(&mut payload);
     Ok(Revision { id, time, payload })
 }

@@ -106,6 +106,100 @@ fn history_is_pinned_and_manual_prices_are_normalized() -> Result<()> {
 }
 
 #[test]
+fn auto_review_has_zero_usd_in_previous_snapshots_and_current_prices() -> Result<()> {
+    let (_tmp, mut c) = setup()?;
+    // Simulate an existing database whose pinned catalog predates the rule.
+    c.execute(
+        r#"UPDATE price_revisions SET payload_json=json_remove(payload_json, '$.models."codex-auto-review"')"#,
+        [],
+    )?;
+    let stamp = "2025-10-01T01:00:00+00:00";
+    add(&c, "a", "s", stamp, "codex-auto-review", "standard")?;
+    add(
+        &c,
+        "b",
+        "s",
+        stamp,
+        "openai/codex-auto-review-2026-11-07",
+        "priority",
+    )?;
+    c.execute(
+        "UPDATE usage_events SET input_tokens=300000,cache_write_input_tokens=200,total_tokens=300010 WHERE event_id='b'",
+        [],
+    )?;
+    report::capture_snapshots(&c, true)?;
+    report::init(&mut c)?;
+    report::warm(&mut c, "UTC")?;
+    assert_eq!(scalar(&c, "SELECT COUNT(*) FROM price_revisions"), 2);
+    assert_eq!(
+        scalar(
+            &c,
+            "SELECT COUNT(*) FROM event_price_snapshots WHERE revision_id=1"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &c,
+            r#"SELECT json_type(payload_json, '$.models."codex-auto-review"') IS NULL FROM price_revisions WHERE id=1"#
+        ),
+        1
+    );
+    for mode in ["snapshot", "current"] {
+        let summary = get(&mut c, "/api/summary", &[("price_mode", mode)])?;
+        let total = &summary["total"];
+        assert_eq!(total["api_usd_known"], 0.);
+        assert_eq!(total["total_tokens"], 300120);
+        assert_eq!(total["priced_calls"], 2);
+        assert_eq!(total["unknown_price_calls"], 0);
+        assert_eq!(total["unknown_fast_price_calls"], 0);
+        assert_eq!(total["unknown_credit_calls"], 2);
+        assert_eq!(total["unpriced_tokens"], 0);
+        assert_eq!(summary["unknown_models"], json!([]));
+        let detail = get(
+            &mut c,
+            "/api/sessions/detail",
+            &[("session", "s"), ("price_mode", mode)],
+        )?;
+        assert_eq!(detail["total"], *total);
+        for row in detail["requests"].as_array().unwrap() {
+            assert_eq!(row["api_cost_unknown"], false);
+            assert_eq!(row["api_usd_known"], 0.);
+            assert_eq!(row["price_snapshot"]["revision_id"], 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_review_does_not_hide_other_missing_prices_or_replace_manual_rates() -> Result<()> {
+    let (_tmp, mut c) = setup()?;
+    let stamp = "2025-10-01T01:00:00+00:00";
+    add(&c, "paid", "s", stamp, "gpt-5.4", "standard")?;
+    add(&c, "free", "s", stamp, "codex-auto-review", "standard")?;
+    add(
+        &c,
+        "other",
+        "s",
+        stamp,
+        "codex-auto-review-other",
+        "standard",
+    )?;
+    let summary = get(&mut c, "/api/summary", &[])?;
+    assert_eq!(
+        summary["unknown_models"],
+        json!(["codex-auto-review-other"])
+    );
+    assert_eq!(summary["total"]["priced_calls"], 2);
+    assert_eq!(summary["total"]["api_usd_known"], 0.000355);
+    put(&mut c, "codex-auto-review", "4")?;
+    let current = get(&mut c, "/api/summary", &[("price_mode", "current")])?;
+    assert_eq!(current["total"]["api_usd_known"], 0.000895);
+    assert_eq!(get(&mut c, "/api/summary", &[])?["total"], summary["total"]);
+    Ok(())
+}
+
+#[test]
 fn first_known_model_revision_is_backfilled_without_replacing_pinned_data() -> Result<()> {
     let (_tmp, mut c) = setup()?;
     add(
