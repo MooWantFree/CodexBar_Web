@@ -11,7 +11,7 @@ use tray_icon::{
     menu::{IconMenuItem, Menu, MenuEvent, PredefinedMenuItem},
 };
 #[cfg(windows)]
-use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent, dpi::PhysicalPosition};
 
 #[cfg(windows)]
 mod popup;
@@ -119,6 +119,7 @@ impl Tray {
                     button,
                     button_state: MouseButtonState::Up,
                     rect,
+                    position,
                     ..
                 } = event
                 else {
@@ -126,7 +127,10 @@ impl Tray {
                 };
                 let cmd = match button {
                     MouseButton::Left => Command::TrayQuick(rect),
-                    MouseButton::Right => Command::TrayMenu(rect),
+                    MouseButton::Right => Command::TrayMenu {
+                        icon: rect,
+                        click: position,
+                    },
                     _ => return,
                 };
                 let _ = tx.try_send(cmd);
@@ -165,7 +169,7 @@ impl Tray {
     ) {
         let task = cx.update(|cx| {
             self.dismiss(cx);
-            let options = popup::options(
+            let options = popup::today_options(
                 rect,
                 crate::quick::panel_size(host.service.config.offline),
                 cx,
@@ -200,6 +204,7 @@ impl Tray {
     pub(super) async fn show_menu(
         &mut self,
         rect: tray_icon::Rect,
+        click: PhysicalPosition<f64>,
         host: &Desktop,
         cx: &mut AsyncApp,
     ) {
@@ -208,7 +213,7 @@ impl Tray {
         }
         let task = cx.update(|cx| {
             self.dismiss(cx);
-            popup::open(rect, host, cx)
+            popup::open(rect, click, host, cx)
         });
         match task.await {
             Ok(window) => self.popup = Some(window.into()),

@@ -15,7 +15,10 @@ pub enum Command {
     Restart,
     Quit,
     #[cfg(windows)]
-    TrayMenu(tray_icon::Rect),
+    TrayMenu {
+        icon: tray_icon::Rect,
+        click: tray_icon::dpi::PhysicalPosition<f64>,
+    },
     #[cfg(windows)]
     TrayQuick(tray_icon::Rect),
     LocalChange,
@@ -164,9 +167,9 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
                         }
                     }
                     #[cfg(windows)]
-                    Command::TrayMenu(rect) => {
+                    Command::TrayMenu { icon, click } => {
                         if let Some(tray) = &mut tray {
-                            tray.show_menu(rect, &host, cx).await;
+                            tray.show_menu(icon, click, &host, cx).await;
                         }
                     }
                     Command::Quit | Command::Restart => {

@@ -6,7 +6,7 @@ use crate::{
     view::{app_mark, col, row},
 };
 use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
-use tray_icon::Rect;
+use tray_icon::{Rect, dpi::PhysicalPosition};
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
@@ -22,7 +22,7 @@ fn menu_size() -> Size<Pixels> {
     size(px(WIDTH), px(HEIGHT))
 }
 
-fn position(
+fn today_position(
     icon: Rect,
     scale: f32,
     work: Bounds<Pixels>,
@@ -52,10 +52,54 @@ fn position(
     Bounds::new(origin, size)
 }
 
-pub(super) fn options(rect: Rect, requested: Size<Pixels>, cx: &App) -> WindowOptions {
+fn menu_position(
+    click: PhysicalPosition<f64>,
+    scale: f32,
+    screen: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    // Match the native tray menu's bottom-left alignment. A context menu
+    // can overlap the taskbar, so constrain it to the entire monitor.
+    let size = menu_size().min(&screen.size);
+    let x = px(click.x as f32 / scale);
+    let y = px(click.y as f32 / scale);
+    let left = if x + size.width <= screen.right() {
+        x
+    } else {
+        x - size.width
+    };
+    let top = if y - size.height >= screen.top() {
+        y - size.height
+    } else {
+        y
+    };
+    Bounds::new(
+        point(
+            left.clamp(screen.left(), screen.right() - size.width),
+            top.clamp(screen.top(), screen.bottom() - size.height),
+        ),
+        size,
+    )
+}
+
+pub(super) fn today_options(rect: Rect, size: Size<Pixels>, cx: &App) -> WindowOptions {
+    let center = PhysicalPosition::new(
+        rect.position.x + rect.size.width as f64 / 2.,
+        rect.position.y + rect.size.height as f64 / 2.,
+    );
+    options(center, size, cx, |scale, display| {
+        today_position(rect, scale, display.visible_bounds(), size)
+    })
+}
+
+fn options(
+    anchor: PhysicalPosition<f64>,
+    requested: Size<Pixels>,
+    cx: &App,
+    place: impl FnOnce(f32, &dyn PlatformDisplay) -> Bounds<Pixels>,
+) -> WindowOptions {
     let center = POINT {
-        x: (rect.position.x + rect.size.width as f64 / 2.).round() as i32,
-        y: (rect.position.y + rect.size.height as f64 / 2.).round() as i32,
+        x: anchor.x.round() as i32,
+        y: anchor.y.round() as i32,
     };
     // tray-icon reports physical desktop coordinates. GPUI's Windows
     // DisplayId is the HMONITOR, and its work area uses that display's DPI.
@@ -78,7 +122,7 @@ pub(super) fn options(rect: Rect, requested: Size<Pixels>, cx: &App) -> WindowOp
         .or_else(|| cx.primary_display());
     let bounds = display
         .as_ref()
-        .map(|d| WindowBounds::Windowed(position(rect, scale, d.visible_bounds(), requested)))
+        .map(|d| WindowBounds::Windowed(place(scale, d.as_ref())))
         .unwrap_or_else(|| WindowBounds::centered(None, requested, cx));
     WindowOptions {
         window_bounds: Some(bounds),
@@ -98,6 +142,7 @@ pub(super) fn options(rect: Rect, requested: Size<Pixels>, cx: &App) -> WindowOp
 
 pub(super) fn open(
     rect: Rect,
+    click: PhysicalPosition<f64>,
     host: &Desktop,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Popup>>> {
@@ -106,7 +151,10 @@ pub(super) fn open(
     let names = ACTIONS.map(|(label, _, _)| SharedString::from(labels.get(label)));
     let theme = prefs.theme.clone();
     let sender = host.sender.clone();
-    cx.open_window(options(rect, menu_size(), cx), move |w, cx| {
+    let options = options(click, menu_size(), cx, |scale, display| {
+        menu_position(click, scale, display.bounds())
+    });
+    cx.open_window(options, move |w, cx| {
         w.set_window_title("Codex Report · Menu");
         let popup = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -297,7 +345,7 @@ impl Render for Popup {
 
 #[cfg(test)]
 mod tests {
-    use super::{ACTIONS, GAP, menu_size, position, step};
+    use super::{ACTIONS, GAP, menu_position, menu_size, step, today_position};
     use gpui_kit::{Bounds, point, px, size};
     use tray_icon::{
         Rect,
@@ -314,42 +362,60 @@ mod tests {
     #[test]
     fn anchors_above_taskbar_at_double_scale() {
         let work = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
-        let p = position(icon(3000., 2090.), 2., work, menu_size());
+        let p = today_position(
+            icon(3000., 2090.),
+            2.,
+            work,
+            crate::quick::panel_size(false),
+        );
         assert_eq!(p.bottom(), work.bottom() - px(GAP));
         assert_eq!(p.center().x, px(1508.));
     }
     #[test]
     fn stays_inside_side_and_top_taskbars_on_negative_displays() {
         let work = Bounds::new(point(px(-1240.), px(48.)), size(px(1240.), px(900.)));
-        let left = position(icon(-1912., 630.), 1.5, work, menu_size());
+        let left = today_position(
+            icon(-1912., 630.),
+            1.5,
+            work,
+            crate::quick::panel_size(true),
+        );
         assert_eq!(left.left(), work.left() + px(GAP));
-        let top = position(icon(-40., 22.), 1.5, work, menu_size());
+        let top = today_position(icon(-40., 22.), 1.5, work, crate::quick::panel_size(true));
         assert_eq!(top.top(), work.top() + px(GAP));
         assert_eq!(top.right(), work.right() - px(GAP));
-        let corner = position(icon(1., 1410.), 1.5, work, menu_size());
+        let corner = today_position(icon(1., 1410.), 1.5, work, crate::quick::panel_size(true));
         assert_eq!(corner.right(), work.right() - px(GAP));
         assert_eq!(corner.bottom(), work.bottom() - px(GAP));
     }
     #[test]
     fn today_is_anchored_and_fits_a_short_work_area() {
         let work = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(480.)));
-        let p = position(icon(1910., 988.), 2., work, crate::quick::panel_size(false));
+        let p = today_position(icon(1910., 988.), 2., work, crate::quick::panel_size(false));
         assert_eq!(p.top(), px(GAP));
         assert_eq!(p.bottom(), work.bottom() - px(GAP));
         assert_eq!(p.right(), work.right() - px(GAP));
         assert_eq!(p.size.width, crate::quick::panel_size(false).width);
     }
     #[test]
-    fn today_and_menu_share_an_anchor_on_a_bottom_taskbar() {
-        let work = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
-        let icon = icon(3000., 2090.);
-        let menu = position(icon, 2., work, menu_size());
-        for offline in [true, false] {
-            let today = position(icon, 2., work, crate::quick::panel_size(offline));
-            assert_eq!(today.center().x, menu.center().x);
-            assert_eq!(today.bottom(), menu.bottom());
-            assert!(today.bottom() < px(2090. / 2.));
-        }
+    fn menu_starts_at_the_actual_click_even_inside_the_taskbar() {
+        let screen = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let menu = menu_position(PhysicalPosition::new(3006., 2102.), 2., screen);
+        assert_eq!((menu.left(), menu.bottom()), (px(1503.), px(1051.)));
+        assert_eq!(menu.size, menu_size());
+        let right = menu_position(PhysicalPosition::new(3800., 2102.), 2., screen);
+        assert_eq!((right.right(), right.bottom()), (px(1900.), px(1051.)));
+    }
+    #[test]
+    fn menu_flips_below_the_click_on_a_scaled_negative_monitor() {
+        let screen = Bounds::new(point(px(-1280.), px(-100.)), size(px(1280.), px(720.)));
+        let menu = menu_position(PhysicalPosition::new(-60., -120.), 1.5, screen);
+        assert_eq!((menu.right(), menu.top()), (px(-40.), px(-80.)));
+        let tiny = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(180.)));
+        assert_eq!(
+            menu_position(PhysicalPosition::new(80., 75.), 1., tiny),
+            tiny
+        );
     }
     #[test]
     fn keyboard_wraps_between_report_and_app_controls() {
