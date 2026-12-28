@@ -265,6 +265,80 @@ fn fast_fallback_is_not_counted_as_confirmed_in_quota_or_display() -> Result<()>
 }
 
 #[test]
+fn model_tiers_keep_separate_charges_tokens_and_timing_in_the_same_hour() -> Result<()> {
+    let (_tmp, mut c) = setup()?;
+    let speed = json!({"models":{"gpt-5.4":{"fast":{"included_usage":2.5,"credits":2}}}});
+    db::set_metadata(&c, "codex_speed_multipliers_v1", &speed.to_string())?;
+    for (id, minute, tier) in [
+        ("s", "11", "standard"),
+        ("f", "12", "priority"),
+        ("u", "13", "unknown"),
+        ("a", "14", "fast"),
+    ] {
+        add(
+            &c,
+            id,
+            "s",
+            &format!("2025-10-01T12:{minute}:00+00:00"),
+            "gpt-5.4",
+            tier,
+        )?;
+    }
+    c.execute("UPDATE usage_events SET estimated_work_seconds=1,output_tokens=20,total_tokens=120 WHERE event_id='f'", [])?;
+    for mode in ["snapshot", "current"] {
+        let report = get(&mut c, "/api/summary", &[("price_mode", mode)])?;
+        assert_eq!(report["models"].as_array().unwrap().len(), 1);
+        assert_eq!(report["daily"][0]["models"].as_array().unwrap().len(), 1);
+        assert_eq!(report["total"]["calls"], 4);
+        assert_eq!(report["total"]["total_tokens"], 450);
+        let rows = report["models_by_tier"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let fast = &rows[0];
+        let regular = &rows[1];
+        assert_eq!(fast["key"], regular["key"]);
+        assert_eq!(fast["fast_calls"], 2);
+        assert_eq!(fast["calls"], 2);
+        assert_eq!(fast["total_tokens"], 230);
+        assert_eq!(fast["estimated_work_seconds"], 3.5);
+        assert_eq!(fast["output_tokens_per_second"], 30. / 3.5);
+        assert_eq!(
+            fast["fast_surcharge_usd"],
+            report["total"]["fast_surcharge_usd"]
+        );
+        assert!(fast["fast_surcharge_usd"].as_f64().unwrap() > 0.);
+        assert_eq!(regular["fast_calls"], 0);
+        assert_eq!(regular["calls"], 2);
+        assert_eq!(regular["unknown_tier_calls"], 1);
+        assert_eq!(regular["tier_coverage_percent"], 50.);
+        assert_eq!(regular["fast_surcharge_usd"], 0.);
+        assert_eq!(regular["total_tokens"], 220);
+        assert_eq!(regular["output_tokens_per_second"], 4.);
+        for key in ["api_usd_known", "credits_known"] {
+            let sum: f64 = rows.iter().map(|r| r[key].as_f64().unwrap()).sum();
+            assert!((report["total"][key].as_f64().unwrap() - sum).abs() < 1e-12);
+        }
+        // A partial hour reads the same calls directly, bypassing the cache.
+        let raw = get(
+            &mut c,
+            "/api/summary",
+            &[
+                ("price_mode", mode),
+                ("start", "2025-10-01"),
+                ("end", "2025-10-01"),
+                ("start_time", "12:10"),
+                ("end_time", "12:15"),
+            ],
+        )?;
+        assert_eq!(raw["models_by_tier"], report["models_by_tier"]);
+    }
+    c.execute("UPDATE usage_events SET service_tier='standard'", [])?;
+    let changed = get(&mut c, "/api/summary", &[])?;
+    assert_eq!(changed["models_by_tier"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["models_by_tier"][0]["fast_calls"], 0);
+    Ok(())
+}
+
+#[test]
 fn ancestry_and_project_filters_include_missing_parents_and_cycles() -> Result<()> {
     let (_tmp, mut c) = setup()?;
     c.execute_batch("INSERT INTO session_metadata VALUES ('leaf','root',0,1),('cycle-a','cycle-b',1,0),('cycle-b','cycle-a',1,0);
@@ -494,8 +568,8 @@ fn out_of_order_and_duplicate_revision_dates_choose_maximum_qualifying_id() -> R
 }
 
 #[test]
-fn python_hour_payload_and_pricing_key_are_reused_after_restart() -> Result<()> {
-    let (tmp, c) = setup()?;
+fn legacy_hours_are_rebuilt_once_then_reused_after_restart() -> Result<()> {
+    let (tmp, mut c) = setup()?;
     add(
         &c,
         "py",
@@ -524,6 +598,10 @@ fn python_hour_payload_and_pricing_key_are_reused_after_restart() -> Result<()> 
         SELECT 'snapshot',hour,version,?1,?2 FROM quota_usage_hours WHERE hour='2025-10-01T12'",
         params![key, payload],
     )?;
+    let rebuilt = get(&mut c, "/api/summary", &[])?;
+    assert_eq!(rebuilt["models_by_tier"][0]["calls"], 1);
+    let new_key: String = c.query_row("SELECT pricing_key FROM summary_hours", [], |r| r.get(0))?;
+    assert_ne!(new_key, key);
     c.execute_batch(
         "CREATE TRIGGER no_rebuild BEFORE INSERT ON summary_hours
         BEGIN SELECT RAISE(ABORT,'unexpected summary rebuild'); END;",
@@ -541,6 +619,7 @@ fn python_hour_payload_and_pricing_key_are_reused_after_restart() -> Result<()> 
     report::init(&mut c)?;
     assert_eq!(scalar(&c, "SELECT COUNT(*) FROM price_revisions"), 1);
     let cached = get(&mut c, "/api/summary", &[])?;
+    assert_eq!(cached["models_by_tier"], rebuilt["models_by_tier"]);
     let raw = get(&mut c, "/api/projects/daily", &[("project", "project")])?;
     for k in ["daily", "hourly", "models", "unknown_models", "total"] {
         assert_eq!(cached[k], raw[k], "{k}");

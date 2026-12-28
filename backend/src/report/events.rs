@@ -56,6 +56,11 @@ fn percent(part: i64, total: i64) -> f64 {
 }
 
 impl Bucket {
+    /// For an individual call or a tier-specific hourly subtotal.
+    pub(super) fn is_fast(&self) -> bool {
+        self.fast_calls > 0
+    }
+
     pub fn merge(&mut self, other: &Self) {
         macro_rules! add { ($($key:ident),+)=>{$(self.$key+=other.$key;)+} }
         add!(

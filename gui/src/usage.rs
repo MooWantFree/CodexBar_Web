@@ -16,9 +16,8 @@ const TOTAL: Spec = ("total_tokens", "totalToken", 125.);
 const FAST_CALLS: Spec = ("fast_calls", "fastCalls", 98.);
 const TIER: Spec = ("tier_coverage_percent", "tierCoverage", 112.);
 const MODELS: &[Spec] = &[
-    ("model", "model", 173.),
+    ("model", "model", 208.),
     CALLS,
-    FAST_CALLS,
     INPUT,
     CACHED,
     OUTPUT,
@@ -86,6 +85,13 @@ fn palette(key: &str) -> Hsla {
 }
 fn model_id(v: &Value) -> &str {
     v["model"].as_str().unwrap_or_else(|| txt(&v["key"]))
+}
+fn model_label(r: &Value) -> String {
+    let mut label = display(r);
+    if r["fast_calls"].as_u64().is_some_and(|n| n > 0) {
+        label.push_str(" (fast)");
+    }
+    label
 }
 fn names(v: &Value, key: &str) -> String {
     rows(v, key)
@@ -164,9 +170,11 @@ impl Board {
                     "project" => Cell::from(display(r))
                         .secondary(txt(&r["path"]).into())
                         .note(txt(&r["path"]).into()),
-                    "model" => Cell::from(display(r)).swatch(palette(
-                        r["model_id"].as_str().unwrap_or_else(|| model_id(r)),
-                    )),
+                    "model" => match r["model_id"].as_str() {
+                        // Individual requests already have a separate tier column.
+                        Some(id) => Cell::from(display(r)).swatch(palette(id)),
+                        None => Cell::from(model_label(r)).swatch(palette(model_id(r))),
+                    },
                     "models" => names(r, "model_entries").into(),
                     "timestamp" | "last_activity" => Cell::from(self.date(v))
                         .number(stamp(v).map(|d| d.timestamp_millis() as f64)),
@@ -581,7 +589,7 @@ impl Board {
         if data.is_null() {
             return self.loading(Slot::Summary, cx);
         }
-        let models = rows(data, "models");
+        let models = rows(data, "models_by_tier");
         let table = self.grid(
             "models",
             self.t("usageByModel"),
@@ -850,5 +858,26 @@ impl Board {
                     }
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MODELS, model_label};
+
+    #[test]
+    fn only_fast_model_rows_get_the_suffix() {
+        let mut row = serde_json::json!({"display_name":"GPT-5.4","fast_calls":0});
+        assert_eq!(model_label(&row), "GPT-5.4");
+        row["fast_calls"] = 3.into();
+        assert_eq!(model_label(&row), "GPT-5.4 (fast)");
+    }
+
+    #[test]
+    fn model_breakdown_has_one_call_count_and_keeps_the_fast_surcharge() {
+        let keys: Vec<_> = MODELS.iter().map(|col| col.0).collect();
+        assert!(keys.contains(&"calls"));
+        assert!(!keys.contains(&"fast_calls"));
+        assert!(keys.contains(&"fast_surcharge_usd"));
     }
 }

@@ -496,7 +496,7 @@ impl Tables {
         };
         match slot {
             Slot::Summary => {
-                check("models", "models");
+                check("models", "models_by_tier");
                 check("ledger", grain);
             }
             Slot::Projects => check("projects", "projects"),
@@ -920,6 +920,16 @@ fn display_order(name: &str, spec: &[Spec]) -> Vec<usize> {
 mod tests {
     use super::{Cell, Slot, Tables, display_order, fit_widths, shows_meter};
     use serde_json::json;
+
+    #[test]
+    fn a_tier_correction_refreshes_only_the_model_breakdown() {
+        let tables = Tables::default();
+        let old = json!({"models_by_tier":[{"key":"same","calls":3,"fast_calls":0}]});
+        let new = json!({"models_by_tier":[{"key":"same","calls":2,"fast_calls":0},{"key":"same","calls":1,"fast_calls":1}]});
+        tables.report_changed(Slot::Summary, &old, &new, "daily");
+        assert!(tables.dirty_rows.borrow().contains("models"));
+        assert!(!tables.dirty_rows.borrow().contains("ledger"));
+    }
 
     #[test]
     fn unrelated_scans_leave_the_selected_project_table_alone() {

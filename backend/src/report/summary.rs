@@ -1,4 +1,4 @@
-//! UTC-hour summaries retain the Python payload format and invalidation key.
+//! UTC-hour summaries store separate Fast and non-Fast model subtotals.
 //! Keep per-call timing additions ordered even when merging model subtotals.
 use super::{
     events::{project_name, visit, Bucket, Event, Filter},
@@ -56,6 +56,8 @@ impl Group {
 #[derive(Default)]
 pub(super) struct Summary {
     total: Group,
+    // Only the overview needs a second projection. Charts still group by model.
+    by_tier: Option<[Models; 2]>,
     daily: BTreeMap<String, Group>,
     hourly: BTreeMap<String, Group>,
 }
@@ -69,6 +71,12 @@ fn local_hour(e: &Event, tz: Tz) -> String {
 impl Summary {
     fn merge(&mut self, day: &str, hour: &str, model: &Option<String>, b: &Bucket) {
         self.total.add(model, b);
+        if let Some(tiers) = &mut self.by_tier {
+            tiers[usize::from(b.is_fast())]
+                .entry(model.clone())
+                .or_default()
+                .merge(b);
+        }
         self.daily.entry(day.to_owned()).or_default().add(model, b);
         self.hourly
             .entry(hour.to_owned())
@@ -109,14 +117,23 @@ impl Summary {
             .filter(|m| m["unknown_price_calls"] != 0)
             .map(|m| m["key"].clone())
             .collect::<Vec<_>>();
-        json!({"total":self.total.total.public("total"),"daily":daily,"hourly":hourly,
+        let mut out = json!({"total":self.total.total.public("total"),"daily":daily,"hourly":hourly,
             "models":models,"unknown_models":unknown,"pricing":cat.public(),"notes":[
             "cached input 已包含在 input tokens 中。",
             "Fast 请求由 logs_2.sqlite 中 response.create/Submission 的 priority 证据按 turn_id 关联。",
             "等价金额是基础美元单价与订阅 Fast 倍率的估算，按调用汇总。",
             "无法确认服务档位的请求按 Standard 基础价估算，并单独显示档位覆盖率。",
             "工具调用、套餐抵扣、合同折扣和区域处理倍率不在金额中。"
-        ]})
+        ]});
+        if let Some(tiers) = &self.by_tier {
+            let mut rows: Vec<_> = tiers
+                .iter()
+                .flat_map(|models| model_rows(models, cat, false, false))
+                .collect();
+            rows.sort_by_key(tokens);
+            out["models_by_tier"] = Value::Array(rows);
+        }
+        out
     }
 }
 
@@ -188,8 +205,9 @@ fn quote(value: Option<&str>) -> String {
     out
 }
 pub(super) fn pricing_key(version: &store::PriceVersion, tz: &str) -> String {
+    // v1 combined service tiers, so regenerate those hours from usage_events.
     let encoded = format!(
-        "[1, {}, {}, {}, {}]",
+        "[2, {}, {}, {}, {}]",
         quote(Some(tz)),
         json!(version.revision),
         quote(version.speed.as_deref()),
@@ -204,7 +222,7 @@ fn next(hour: &str) -> Result<String> {
     Ok(t.format("%Y-%m-%dT%H").to_string())
 }
 
-type Key = (String, String, Option<String>);
+type Key = (String, String, Option<String>, bool);
 type SavedRow = (String, String, Option<String>, Bucket);
 type Timings = Vec<(usize, f64)>;
 #[derive(Default)]
@@ -216,7 +234,12 @@ struct Hour {
 impl Hour {
     fn add(&mut self, e: Event, tz: Tz) {
         self.unpinned |= !e.pinned;
-        let key = (e.day.clone(), local_hour(&e, tz), e.model);
+        let key = (
+            e.day.clone(),
+            local_hour(&e, tz),
+            e.model,
+            e.charges.is_fast(),
+        );
         let entry = self.groups.entry(key);
         let i = entry.index();
         let b = entry.or_default();
@@ -227,7 +250,8 @@ impl Hour {
     }
     fn encode(self) -> Result<String> {
         let mut rows = Vec::new();
-        for ((day, hour, model), b) in self.groups {
+        // The bucket itself carries the Fast count, so no extra payload field is needed.
+        for ((day, hour, model, _), b) in self.groups {
             let mut values = serde_json::to_value(b)?;
             values
                 .as_object_mut()
@@ -257,8 +281,14 @@ fn merge_cached(
     }
     // Only timing values are stored separately. Replay in source order.
     for (i, t) in times {
-        let (day, hour, model, _) = rows.get(i).context("Invalid hour timing index")?;
+        let (day, hour, model, b) = rows.get(i).context("Invalid hour timing index")?;
         if keep(day) {
+            if let Some(tiers) = &mut out.by_tier {
+                tiers[usize::from(b.is_fast())]
+                    .get_mut(model)
+                    .unwrap()
+                    .estimated_work_seconds += t;
+            }
             for g in [
                 &mut out.total,
                 out.daily.get_mut(shifted.unwrap_or(day)).unwrap(),
@@ -399,7 +429,10 @@ pub(super) fn summary(c: &Connection, cat: &Catalog, range: &Range, tz: Tz) -> R
         .map(|s| &s[..13])
         .unwrap_or(&cutoff)
         .min(&cutoff);
-    let mut result = Summary::default();
+    let mut result = Summary {
+        by_tier: Some(Default::default()),
+        ..Summary::default()
+    };
     let read = |out: &mut Summary, lo: Option<&str>, hi: Option<&str>| {
         visit(
             c,

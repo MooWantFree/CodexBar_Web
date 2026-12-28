@@ -182,6 +182,18 @@ impl Grid {
             line = line
                 .gap_2()
                 .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(*dot));
+            // Keep the tier visible when a long model name is truncated.
+            if self.name == "models"
+                && let Some(model) = cell.text.strip_suffix(" (fast)")
+            {
+                return line.child(
+                    row()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().min_w_0().truncate().child(model.to_owned()))
+                        .child(div().flex_shrink_0().text_color(accent(cx)).child("(fast)")),
+                );
+            }
         } else if first {
             let icon = match key {
                 "project" => Some("folder"),
