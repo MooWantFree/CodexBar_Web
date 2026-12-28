@@ -6,7 +6,13 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap, sync::LazyLock};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    cmp::Ordering,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::LazyLock,
+};
 
 mod appearance;
 mod controls;
@@ -111,6 +117,24 @@ struct Grid {
     partial_prices: bool,
 }
 impl Grid {
+    fn replace_rows(&mut self, rows: Vec<Row>) {
+        self.rows = rows;
+        self.partial_prices = self.name == "ledger"
+            && self.keys.iter().zip(&self.indices).any(|(&key, &index)| {
+                key == "api_usd_known"
+                    && self
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r.cells[index].decoration, Decoration::Partial(_)))
+            });
+        // Requests are sorted and paginated by the backend.
+        if self.name != "requests"
+            && let Some((col, desc)) = self.sorting
+        {
+            self.sort(col, desc);
+        }
+    }
+
     fn fit_viewport(&mut self, width: Pixels) -> bool {
         self.viewport = width;
         let Some(preferred) = &self.preferred else {
@@ -444,6 +468,7 @@ impl TableDelegate for Grid {
 }
 pub struct Tables {
     inner: RefCell<HashMap<&'static str, Entity<TableState<Grid>>>>,
+    dirty_rows: RefCell<HashSet<&'static str>>,
     orders: RefCell<HashMap<&'static str, (&'static str, bool)>>,
 }
 impl Default for Tables {
@@ -454,16 +479,49 @@ impl Default for Tables {
             .collect();
         Self {
             inner: RefCell::default(),
+            dirty_rows: RefCell::default(),
             orders: RefCell::new(orders),
         }
     }
 }
 impl Tables {
+    // Scans may update only metadata or an unrelated project. Compare each
+    // table's own input and coalesce updates until it is next rendered.
+    pub fn report_changed(&self, slot: Slot, old: &Value, new: &Value, grain: &str) {
+        let mut dirty = self.dirty_rows.borrow_mut();
+        let mut check = |name: &'static str, key: &str| {
+            if old[key] != new[key] {
+                dirty.insert(name);
+            }
+        };
+        match slot {
+            Slot::Summary => {
+                check("models", "models");
+                check("ledger", grain);
+            }
+            Slot::Projects => check("projects", "projects"),
+            Slot::Project => check("projectDays", grain),
+            Slot::Sessions => check("sessions", "sessions"),
+            Slot::Session => check("requests", "requests"),
+            Slot::Prices => {
+                check("prices", "models");
+                // A scheduled multiplier can take effect without a catalog edit.
+                dirty.insert("rates");
+            }
+            Slot::Account => check("resetList", "reset_records"),
+            Slot::History => check("history", "cycles"),
+            Slot::Readings => check("readings", "observations"),
+            _ => {}
+        }
+    }
+
     pub fn clear(&self, name: &str) {
         self.inner.borrow_mut().remove(name);
+        self.dirty_rows.borrow_mut().remove(name);
     }
     pub fn reset(&self) {
         self.inner.borrow_mut().clear();
+        self.dirty_rows.borrow_mut().clear();
     }
 }
 impl Board {
@@ -486,11 +544,7 @@ impl Board {
         }
         if let Some(table) = self.tables.inner.borrow().get("sessions").cloned() {
             table.update(cx, |state, cx| {
-                let grid = state.delegate_mut();
-                grid.rows = self.sessions();
-                if let Some((col, desc)) = grid.sorting {
-                    grid.sort(col, desc);
-                }
+                state.delegate_mut().replace_rows(self.sessions());
                 state.refresh(cx);
             });
         }
@@ -536,7 +590,7 @@ impl Board {
             columns: vec![],
             indices: vec![],
             keys: vec![],
-            rows,
+            rows: Vec::new(),
             owner: cx.weak_entity(),
             empty: self.t("noData"),
             short_amount: self.t("tableAmount").into(),
@@ -620,20 +674,7 @@ impl Board {
                     .collect(),
             );
         }
-        grid.partial_prices = name == "ledger"
-            && grid.indices.iter().any(|index| {
-                spec[*index].0 == "api_usd_known"
-                    && grid
-                        .rows
-                        .iter()
-                        .any(|r| matches!(r.cells[*index].decoration, Decoration::Partial(_)))
-            });
-        if name != "requests"
-            && let Some((c, d)) = grid.sorting
-        {
-            grid.sort(c, d);
-        }
-
+        grid.replace_rows(rows);
         grid
     }
 
@@ -698,16 +739,27 @@ impl Board {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let entity = self
-            .tables
-            .inner
-            .borrow_mut()
-            .entry(name)
-            .or_insert_with(|| {
+        let dirty = self.tables.dirty_rows.borrow_mut().remove(name);
+        let entity = match self.tables.inner.borrow_mut().entry(name) {
+            Entry::Vacant(entry) => {
                 let grid = self.grid_model(name, spec, make(), cx);
-                self.create_table(grid, spec, w, cx)
-            })
-            .clone();
+                entry.insert(self.create_table(grid, spec, w, cx)).clone()
+            }
+            Entry::Occupied(entry) => {
+                let entity = entry.get().clone();
+                if dirty {
+                    // Keep the fitted columns, scroll handles and selection.
+                    // A new TableState would first paint with default widths.
+                    let rows = make();
+                    entity.update(cx, |state, cx| {
+                        state.delegate_mut().replace_rows(rows);
+                        state.refresh(cx);
+                        cx.notify();
+                    });
+                }
+                entity
+            }
+        };
         let active = self.active_pick(name);
         if entity.read(cx).delegate().active != active {
             entity.update(cx, |state, cx| {
@@ -866,7 +918,46 @@ fn display_order(name: &str, spec: &[Spec]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, display_order, fit_widths, shows_meter};
+    use super::{Cell, Slot, Tables, display_order, fit_widths, shows_meter};
+    use serde_json::json;
+
+    #[test]
+    fn unrelated_scans_leave_the_selected_project_table_alone() {
+        let tables = Tables::default();
+        let detail = json!({"daily":[{"key":"2026-12-17","calls":3}]});
+        let old = json!({"projects":[{"key":"focus","calls":3},{"key":"other","calls":1}]});
+        let new = json!({"projects":[{"key":"focus","calls":3},{"key":"other","calls":2}]});
+        tables.report_changed(Slot::Projects, &old, &new, "daily");
+        tables.report_changed(Slot::Project, &detail, &detail, "daily");
+        assert!(tables.dirty_rows.borrow().contains("projects"));
+        assert!(!tables.dirty_rows.borrow().contains("projectDays"));
+
+        let updated = json!({"daily":[{"key":"2026-12-17","calls":4}]});
+        tables.report_changed(Slot::Project, &detail, &updated, "daily");
+        tables.report_changed(Slot::Project, &updated, &updated, "daily");
+        assert!(tables.dirty_rows.borrow().contains("projectDays"));
+        tables.clear("projectDays");
+        assert!(!tables.dirty_rows.borrow().contains("projectDays"));
+        tables.reset();
+        assert!(tables.dirty_rows.borrow().is_empty());
+    }
+
+    #[test]
+    fn compare_the_displayed_grain_even_when_daily_totals_are_unchanged() {
+        let tables = Tables::default();
+        let old = json!({"last_scan":"a","daily":[{"calls":2}],"hourly":[{"calls":2}]});
+        let new = json!({"last_scan":"b","daily":[{"calls":2}],"hourly":[{"calls":1},{"calls":1}]});
+        for slot in [Slot::Summary, Slot::Project] {
+            tables.report_changed(slot, &old, &new, "daily");
+        }
+        assert!(tables.dirty_rows.borrow().is_empty());
+        for slot in [Slot::Summary, Slot::Project] {
+            tables.report_changed(slot, &old, &new, "hourly");
+        }
+        let dirty = tables.dirty_rows.borrow();
+        assert!(dirty.contains("ledger") && dirty.contains("projectDays"));
+        assert!(!dirty.contains("models"));
+    }
 
     #[test]
     fn split_pane_fits_title_and_amount_without_squeezing_other_columns() {

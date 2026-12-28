@@ -761,6 +761,7 @@ impl Board {
             if sessions {
                 let pages = (num(&data["request_count"]) as usize).div_ceil(50);
                 let page = self.request_page;
+                let changing_page = self.results.pending(slot) && self.changing_request_page();
                 let pager = row()
                     .gap_2()
                     .justify_end()
@@ -769,7 +770,7 @@ impl Board {
                             v.request_page = v.request_page.saturating_sub(1);
                             v.load_detail(w, cx)
                         })
-                        .disabled(page == 0 || self.results.pending(slot)),
+                        .disabled(page == 0 || changing_page),
                     )
                     .child(note(format!("{} / {}", page + 1, pages.max(1)), cx))
                     .child(
@@ -777,7 +778,7 @@ impl Board {
                             v.request_page += 1;
                             v.load_detail(w, cx)
                         })
-                        .disabled(page + 1 >= pages || self.results.pending(slot)),
+                        .disabled(page + 1 >= pages || changing_page),
                     );
                 body = body.child(pager).child(self.grid(
                     "requests",

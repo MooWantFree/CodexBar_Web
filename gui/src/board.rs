@@ -326,6 +326,7 @@ impl Board {
         self.columns = None;
         self.save();
         self.load(w, cx);
+        cx.notify();
     }
     pub fn on_scan(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.start(Slot::Config, Job::Config, w, cx);
@@ -420,6 +421,15 @@ impl Board {
         }
     }
     pub fn start(&mut self, slot: Slot, job: Job, w: &mut Window, cx: &mut Context<Self>) {
+        // An already visible report stays usable while a new snapshot is
+        // being read. Only first loads and explicit operations need a busy UI.
+        let silent = !self.get(slot).is_null()
+            && match slot {
+                Slot::Config => self.prefs.page != Page::Settings,
+                Slot::Projects | Slot::Project | Slot::Sessions | Slot::Summary => true,
+                Slot::Session => !self.changing_request_page(),
+                _ => false,
+            };
         let ticket = self.results.start(slot);
         let service = self.host.service.clone();
         let when = Instant::now();
@@ -434,14 +444,27 @@ impl Board {
                     return;
                 }
                 match result {
-                    Ok(value) => view.arrived(slot, value, w, cx),
+                    Ok(value) => {
+                        // Even if totals match, a call may have moved to a
+                        // different day. Still check the selected detail.
+                        let changed = !silent || view.get(slot) != &value;
+                        view.arrived(slot, value, w, cx);
+                        if !changed {
+                            return;
+                        }
+                    }
                     Err(e) => view.error = view.labels.backend(&e.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
+        if !silent {
+            cx.notify();
+        }
+    }
+    pub(crate) fn changing_request_page(&self) -> bool {
+        self.get(Slot::Session)["offset"].as_u64() != Some((self.request_page * 50) as u64)
     }
     fn arrived(&mut self, slot: Slot, data: Value, w: &mut Window, cx: &mut Context<Self>) {
         match slot {
@@ -517,17 +540,7 @@ impl Board {
                 self.load_quota(w, cx);
                 return;
             }
-            Slot::Summary => {
-                for key in ["models", "ledger"] {
-                    self.tables.clear(key);
-                }
-            }
-            Slot::Prices => {
-                self.tables.clear("prices");
-                self.tables.clear("rates");
-            }
             Slot::Projects => {
-                self.tables.clear("projects");
                 let list = rows(&data, "projects");
                 if !list
                     .iter()
@@ -549,7 +562,6 @@ impl Board {
                 }
             }
             Slot::Sessions => {
-                self.tables.clear("sessions");
                 let groups = rows(&data, "sessions");
                 let valid = self.session.as_ref().is_some_and(|(k, own)| {
                     groups.iter().any(|g| {
@@ -569,19 +581,29 @@ impl Board {
                     self.load_detail(w, cx);
                 }
             }
-            Slot::Session => self.tables.clear("requests"),
-            Slot::Project => self.tables.clear("projectDays"),
-            Slot::History => self.tables.clear("history"),
-            Slot::Readings => self.tables.clear("readings"),
-            Slot::Value | Slot::Usage => {}
+            Slot::Session
+            | Slot::Project
+            | Slot::History
+            | Slot::Readings
+            | Slot::Value
+            | Slot::Usage
+            | Slot::Summary
+            | Slot::Prices => {}
         }
+        self.tables
+            .report_changed(slot, self.get(slot), &data, self.prefs.range.grain());
         self.results.store(slot, data);
     }
     fn replace_account(&mut self, data: Value) {
         if self.get(Slot::Account)["reset_history_scope"] != data["reset_history_scope"] {
             self.clear_account();
         }
-        self.tables.clear("resetList");
+        self.tables.report_changed(
+            Slot::Account,
+            self.get(Slot::Account),
+            &data,
+            self.prefs.range.grain(),
+        );
         self.results.invalidate(Slot::Account);
         self.results.store(Slot::Account, data);
     }
