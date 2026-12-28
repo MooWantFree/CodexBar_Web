@@ -62,11 +62,15 @@ fn native_menu(host: &Desktop, cx: &App) -> Result<(Menu, Vec<IconMenuItem>)> {
         items.push(item);
     }
     let tx = host.sender.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    let on_menu = move |event: MenuEvent| {
         if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == event.id) {
             let _ = tx.try_send(*cmd);
         }
-    }));
+    };
+    // The Linux ksni backend uses muda 0.22, which takes a shared handler.
+    #[cfg(target_os = "linux")]
+    let on_menu = std::sync::Arc::new(on_menu);
+    MenuEvent::set_event_handler(Some(on_menu));
     Ok((menu, items))
 }
 

@@ -18,6 +18,27 @@ Windows 构建会把 16 到 256 像素的多尺寸图标嵌入可执行文件。
 
 Windows 界面优先使用 Segoe UI Variable，中文回退到 Microsoft YaHei UI，日文优先使用 Yu Gothic UI。字体来自本机，其他系统沿用平台界面字体。应用图标采用 [Fluent System Icons Regular](assets/fluent/README.md)，构建时嵌入程序，分发时请保留[原始许可](assets/fluent/LICENSE)。窗口控制按钮和组件库内置控件沿用平台样式。
 
+## 发布桌面版
+
+[Native GUI release](../.github/workflows/release.yml) 在推送版本标签时构建并发布桌面版。请先确认标签指向的提交已包含工作流和要发布的代码。普通分支推送不会创建 Release。
+
+例如，发布 `v0.7.0` 时，在要发布的提交上运行以下命令。
+
+```sh
+git tag v0.7.0
+git push origin refs/tags/v0.7.0
+```
+
+使用 `v0.7.0-rc.1` 这类带后缀的标签可发布预览版。工作流进入默认分支后，也可以在 Actions 里手动运行，只构建并保留 7 天产物。
+
+| 平台 | 下载文件 |
+| --- | --- |
+| Windows x86-64 | 直接运行 `.exe`，或下载附带许可证的 `.zip` |
+| macOS Apple Silicon / Intel | 分别下载 `macos-arm64.zip` 或 `macos-x86_64.zip` 结尾的包，解压后打开 `.app` |
+| Linux x86-64 | 解开 `.tar.gz`，在图形会话中运行 `codex-report-gui` |
+
+四个构建都通过离线扫描检查后，工作流才会创建 Release 并附上 `SHA256SUMS.txt`。Windows 程序未签名，macOS 应用仅做本机签名，未经过 Apple 公证。
+
 ## 首次使用
 
 退出使用同一数据目录的旧版程序，再启动桌面版。启动时会复用后端的数据库检查与迁移备份流程。重复启动会唤起已有窗口。旧 Web 服务占用数据目录时，桌面端会提示先退出服务，避免两个进程同时管理同一统计库。
