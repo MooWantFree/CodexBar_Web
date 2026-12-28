@@ -59,16 +59,31 @@ impl Cell {
         }
         self
     }
-    pub fn partial(mut self, warning: Option<String>) -> Self {
-        if let Some(warning) = warning {
-            self.decoration = Decoration::Partial(warning);
-        }
+    pub fn cost_detail(mut self, fee: Option<String>, warning: Option<String>) -> Self {
+        self.decoration = Decoration::Cost { fee, warning };
         self
+    }
+    fn partial_price(&self) -> bool {
+        matches!(
+            self.decoration,
+            Decoration::Cost {
+                warning: Some(_),
+                ..
+            }
+        )
     }
     fn accessible_text(&self) -> String {
         match &self.decoration {
             Decoration::Secondary(s) => format!("{}   {s}", self.text),
-            Decoration::Partial(warning) => format!("{} ({warning})", self.text),
+            Decoration::Cost { fee, warning } => {
+                let mut text = self.text.clone();
+                for detail in fee.iter().chain(warning) {
+                    text.push_str(" (");
+                    text.push_str(detail);
+                    text.push(')');
+                }
+                text
+            }
             _ => self.text.clone(),
         }
     }
@@ -121,11 +136,7 @@ impl Grid {
         self.rows = rows;
         self.partial_prices = self.name == "ledger"
             && self.keys.iter().zip(&self.indices).any(|(&key, &index)| {
-                key == "api_usd_known"
-                    && self
-                        .rows
-                        .iter()
-                        .any(|r| matches!(r.cells[index].decoration, Decoration::Partial(_)))
+                key == "api_usd_known" && self.rows.iter().any(|r| r.cells[index].partial_price())
             });
         // Requests are sorted and paginated by the backend.
         if self.name != "requests"
@@ -292,7 +303,7 @@ impl TableDelegate for Grid {
         let sortable = self.columns[i].sort.is_some();
         let selected = self.sorting.filter(|(c, _)| *c == i).map(|(_, d)| d);
         let right = numeric(self.keys[i]);
-        let color = if selected.is_some() {
+        let color = if selected.is_some() || self.keys[i] == "full" {
             accent(cx)
         } else {
             muted(cx)
@@ -451,7 +462,8 @@ impl TableDelegate for Grid {
                 32.
             }
             > f32::from(self.columns[c].width);
-        let tooltip = if matches!(cell.decoration, Decoration::Partial(_)) {
+        let tooltip = if matches!(cell.decoration, Decoration::Cost { .. }) && !cell.hint.is_empty()
+        {
             format!("{full}\n{}", cell.hint)
         } else if !cell.hint.is_empty() && (cell.hint != full || clipped) {
             cell.hint.clone()
@@ -735,7 +747,6 @@ impl Board {
         title: String,
         spec: &[Spec],
         make: impl FnOnce() -> Vec<Row>,
-        height: f32,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -796,27 +807,36 @@ impl Board {
         if selected {
             out = out.child(self.column_picker(name, spec, embedded, cx));
         }
-        let row_height = row_height(name);
+        let (row_height, height) = grid_heights(name);
         let natural = HEADER_HEIGHT
             + if n == 0 {
                 88.
             } else {
                 (n as f32) * row_height + 5.
             };
+        // A full-height table leaves all vertical scrolling to the parent page.
+        let fill = matches!(height, GridHeight::Fill);
+        let all_rows = matches!(height, GridHeight::AllRows);
+        let body_height = match height {
+            GridHeight::Limit(limit) => natural.min(limit),
+            GridHeight::Fill | GridHeight::AllRows => natural,
+        };
         let body = div()
             .w_full()
             .min_h_0()
+            .h(px(body_height))
             .overflow_hidden()
             .when(embedded, |d| d.rounded_lg())
-            .when(height > 0., |d| {
-                d.h(px(natural.min(height))).flex_shrink_0()
-            })
-            .when(height <= 0., |d| d.flex_initial().h(px(natural)));
+            .when(!fill, |d| d.flex_shrink_0())
+            .when(fill, |d| d.flex_initial());
         let table = DataTable::new(&entity)
             .accessibility_label(title)
             .accessibility_id(name)
             .with_size(component::Size::Size(px(row_height)))
             .header_row_height(px(HEADER_HEIGHT))
+            .when(all_rows, |table| {
+                table.scrollbar_visible(false, true).scroll_bounce(false)
+            })
             .scrollbar_mode(component::scroll::ScrollbarMode::Hover)
             .stripe(false)
             .bordered(false)
@@ -839,8 +859,8 @@ impl Board {
                 });
             });
         });
-        out.when(height <= 0., |d| d.flex_initial().min_h_0())
-            .when(height > 0., |d| d.flex_shrink_0())
+        out.when(fill, |d| d.flex_initial().min_h_0())
+            .when(!fill, |d| d.flex_shrink_0())
             .child(body.child(table))
     }
 }
@@ -904,6 +924,7 @@ fn display_order(name: &str, spec: &[Spec]) -> Vec<usize> {
             "output_tokens_per_second",
         ],
         "requests" => &["timestamp", "model", "api_usd_known", "service_tier"],
+        "history" => &["plan", "cycle_start_at", "used_percent", "full"],
         _ => &[],
     };
     let mut indices: Vec<_> = (0..spec.len()).collect();
@@ -918,7 +939,9 @@ fn display_order(name: &str, spec: &[Spec]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, Slot, Tables, display_order, fit_widths, shows_meter};
+    use super::{
+        Cell, GridHeight, Slot, Tables, display_order, fit_widths, grid_heights, shows_meter,
+    };
     use serde_json::json;
 
     #[test]
@@ -1009,16 +1032,51 @@ mod tests {
     }
 
     #[test]
-    fn copied_labels_keep_subtitles_and_partial_price_warnings() {
-        let session = Cell::from("Session".to_owned()).secondary("Project".to_owned());
-        assert_eq!(session.accessible_text(), "Session   Project");
-        let price = Cell::from("$1.5000".to_owned()).partial(Some("部分调用未计价".into()));
-        assert_eq!(price.accessible_text(), "$1.5000 (部分调用未计价)");
+    fn model_breakdown_leaves_vertical_scrolling_to_the_overview() {
+        assert!(matches!(grid_heights("models").1, GridHeight::AllRows));
+        assert!(matches!(
+            grid_heights("projectDays").1,
+            GridHeight::Limit(_)
+        ));
+        assert!(matches!(grid_heights("ledger").1, GridHeight::Fill));
     }
 
     #[test]
-    fn cost_per_percent_is_an_amount() {
-        assert!(!shows_meter("per_percent"));
+    fn quota_history_keeps_the_full_estimate_in_view() {
+        let spec = [
+            "plan",
+            "cycle_start_at",
+            "fetched_at",
+            "used_percent",
+            "full",
+            "n",
+            "notes",
+        ]
+        .map(|k| (k, k, 120.));
+        assert_eq!(display_order("history", &spec), [0, 1, 3, 4, 2, 5, 6]);
+    }
+
+    #[test]
+    fn copied_labels_keep_subtitles_and_partial_price_warnings() {
+        let session = Cell::from("Session".to_owned()).secondary("Project".to_owned());
+        assert_eq!(session.accessible_text(), "Session   Project");
+        let price = Cell::from("$1.5000".to_owned())
+            .number(Some(1.5))
+            .cost_detail(
+                Some("含 Fast 加价 $0.5000".into()),
+                Some("部分调用计价不完整".into()),
+            );
+        assert_eq!(
+            price.accessible_text(),
+            "$1.5000 (含 Fast 加价 $0.5000) (部分调用计价不完整)"
+        );
+        assert!(price.partial_price());
+        assert_eq!(price.value, Some(1.5));
+    }
+
+    #[test]
+    fn full_estimate_is_an_amount() {
+        assert!(!shows_meter("full"));
         assert!(shows_meter("used_percent"));
         assert!(shows_meter("price_coverage_percent"));
     }

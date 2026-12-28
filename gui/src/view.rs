@@ -107,19 +107,13 @@ pub fn scroller(key: impl Into<SharedString>) -> Stateful<Div> {
         .id(key.into())
         .overflow_y_scroll()
 }
-pub fn metric(
-    label: impl Into<SharedString>,
-    value: String,
-    color: Hsla,
-    sub: String,
-    cx: &App,
-) -> Div {
+pub fn metric(label: Div, value: String, color: Hsla, sub: String, cx: &App) -> Div {
     let size = if value.chars().count() > 14 { 17. } else { 22. };
     col()
         .flex_1()
         .min_w_0()
         .gap_1()
-        .child(note(label, cx).truncate())
+        .child(label.truncate())
         .child(
             div()
                 .truncate()

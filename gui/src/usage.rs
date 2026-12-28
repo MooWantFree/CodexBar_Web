@@ -1,4 +1,4 @@
-use crate::{Board, grid::*, model::*, view::*};
+use crate::{Board, grid::*, locale::Labels, model::*, view::*};
 use codex_report::range::Range;
 use gpui_kit::{
     component::{ActiveTheme, Disableable, input::Input},
@@ -6,8 +6,7 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-const COST: Spec = ("api_usd_known", "apiEquivalent", 135.);
-const FAST: Spec = ("fast_surcharge_usd", "fastApiSurcharge", 116.);
+const COST: Spec = ("api_usd_known", "apiEquivalent", 150.);
 const INPUT: Spec = ("input_tokens", "input", 125.);
 const CACHED: Spec = ("cached_input_tokens", "cached", 118.);
 const OUTPUT: Spec = ("output_tokens", "output", 103.);
@@ -16,14 +15,13 @@ const TOTAL: Spec = ("total_tokens", "totalToken", 125.);
 const FAST_CALLS: Spec = ("fast_calls", "fastCalls", 98.);
 const TIER: Spec = ("tier_coverage_percent", "tierCoverage", 112.);
 const MODELS: &[Spec] = &[
-    ("model", "model", 208.),
+    ("model", "model", 188.),
     CALLS,
     INPUT,
     CACHED,
     OUTPUT,
-    ("output_tokens_per_second", "outputSpeedEstimate", 152.),
+    ("output_tokens_per_second", "outputSpeedEstimate", 144.),
     COST,
-    FAST,
     TIER,
 ];
 const DAYS: &[Spec] = &[
@@ -36,7 +34,6 @@ const DAYS: &[Spec] = &[
     OUTPUT,
     TOTAL,
     COST,
-    FAST,
     TIER,
     ("price_coverage_percent", "priceCoverage", 120.),
 ];
@@ -48,7 +45,6 @@ const SESSIONS: &[Spec] = &[
     ("models", "model", 160.),
     ("last_activity", "lastCall", 180.),
     FAST_CALLS,
-    FAST,
 ];
 const PROJECTS: &[Spec] = &[
     ("project", "project", 210.),
@@ -59,7 +55,6 @@ const PROJECTS: &[Spec] = &[
     INPUT,
     CACHED,
     OUTPUT,
-    FAST,
     ("price_coverage_percent", "priceCoverage", 120.),
 ];
 const REQUESTS: &[Spec] = &[
@@ -70,9 +65,57 @@ const REQUESTS: &[Spec] = &[
     CACHED,
     OUTPUT,
     COST,
-    FAST,
     ("price_snapshot", "savedPriceSnapshot", 153.),
 ];
+
+fn cost_cell(row: &Value, labels: &Labels) -> Cell {
+    // The API equivalent already includes the Fast surcharge.
+    let known = row[COST.0].as_f64().filter(|_| !missing(row, COST.0));
+    let unknown = &row["unknown_price_calls"];
+    let partial = known.is_some() && num(unknown) > 0.;
+    let surcharge = &row["fast_surcharge_usd"];
+    let fee = (known.is_some() && num(surcharge) > 0.)
+        .then(|| labels.fill("includedFastFee", &[("amount", money(surcharge))]));
+    let mut notes = vec![];
+    if num(unknown) > 0. {
+        // Fast calls with incomplete pricing are already part of this count.
+        let label = if num(unknown) == num(&row["unknown_fast_price_calls"]) {
+            "unknownFastSurcharge"
+        } else {
+            "unknownApiCost"
+        };
+        notes.push(labels.fill(label, &[("count", count(unknown))]));
+    }
+    let fallback = row["fast_standard_fallback_calls"]
+        .as_u64()
+        .unwrap_or_default()
+        .max(u64::from(row["api_standard_fallback"] == true));
+    if fallback > 0 {
+        notes.push(labels.fill(
+            "standardRateFallback",
+            &[("count", count(&fallback.into()))],
+        ));
+    }
+    let unpriced = rows(row, "models")
+        .iter()
+        .filter(|m| num(&m["unknown_price_calls"]) > 0.)
+        .map(display)
+        .collect::<Vec<_>>();
+    if !unpriced.is_empty() {
+        notes.push(labels.fill(
+            "modelsWithUnpricedCalls",
+            &[("models", unpriced.join(" · "))],
+        ));
+    }
+    if fee.is_some() {
+        notes.push(labels.get("fastSurchargeDescription"));
+    }
+    Cell::from(price_label(row, COST.0, &labels.get("unknown")))
+        .number(known)
+        .cost_detail(fee, partial.then(|| labels.get("partialCost")))
+        .note(notes.join("\n"))
+}
+
 fn palette(key: &str) -> Hsla {
     let i = key.bytes().fold(5381usize, |a, b| {
         a.wrapping_mul(33).wrapping_add(b as usize)
@@ -249,66 +292,7 @@ impl Board {
                             .join("\n"),
                         )
                     }
-                    "api_usd_known" | "fast_surcharge_usd" => {
-                        let fast = k == "fast_surcharge_usd";
-                        let unknown = &r[if fast {
-                            "unknown_fast_price_calls"
-                        } else {
-                            "unknown_price_calls"
-                        }];
-                        let known = v.as_f64().filter(|_| !missing(r, k));
-                        let partial = known.is_some() && num(unknown) > 0.;
-                        let mut notes = if partial || known.is_none() {
-                            vec![]
-                        } else {
-                            vec![money(v)]
-                        };
-                        if fast {
-                            notes.push(self.t("fastSurchargeDescription"))
-                        }
-                        if num(unknown) > 0. {
-                            notes.push(self.labels.fill(
-                                if fast {
-                                    "unknownFastSurcharge"
-                                } else {
-                                    "unknownApiCost"
-                                },
-                                &[("count", count(unknown))],
-                            ));
-                        }
-                        if !fast {
-                            let fallback = r["fast_standard_fallback_calls"]
-                                .as_u64()
-                                .unwrap_or_default()
-                                .max(u64::from(r["api_standard_fallback"] == true));
-                            if fallback > 0 {
-                                notes.push(self.labels.fill(
-                                    "standardRateFallback",
-                                    &[("count", count(&fallback.into()))],
-                                ));
-                            }
-                        }
-                        let field = if fast {
-                            "unknown_fast_price_calls"
-                        } else {
-                            "unknown_price_calls"
-                        };
-                        let unpriced = rows(r, "models")
-                            .iter()
-                            .filter(|m| num(&m[field]) > 0.)
-                            .map(display)
-                            .collect::<Vec<_>>();
-                        if !unpriced.is_empty() {
-                            notes.push(self.labels.fill(
-                                "modelsWithUnpricedCalls",
-                                &[("models", unpriced.join(" · "))],
-                            ));
-                        }
-                        Cell::from(price_label(r, k, &self.t("unknown")))
-                            .number(known)
-                            .partial(partial.then(|| self.t("partialCost")))
-                            .note(notes.join("\n"))
-                    }
+                    "api_usd_known" => cost_cell(r, &self.labels),
                     _ if k.ends_with("percent") => Cell::from(percent(v)).number(v.as_f64()),
                     _ => Cell::from(count(v)).number(v.as_f64()),
                 }
@@ -433,7 +417,7 @@ impl Board {
             };
             strip = strip.child(hint(
                 ("kpi", i),
-                metric(self.t(label), value, color, sub.clone(), cx),
+                metric(note(self.t(label), cx), value, color, sub.clone(), cx),
                 format!("{extra}\n{sub}"),
             ));
         }
@@ -595,7 +579,6 @@ impl Board {
             self.t("usageByModel"),
             MODELS,
             || models.iter().map(|m| self.usage_row(m, MODELS)).collect(),
-            430.,
             w,
             cx,
         );
@@ -644,7 +627,6 @@ impl Board {
             }),
             DAYS,
             || items.iter().map(|r| self.usage_row(r, DAYS)).collect(),
-            0.,
             w,
             cx,
         )
@@ -695,7 +677,6 @@ impl Board {
                     self.t("sessionUsageRanking"),
                     SESSIONS,
                     || self.sessions(),
-                    0.,
                     w,
                     cx,
                 ));
@@ -714,7 +695,6 @@ impl Board {
                         })
                         .collect()
                 },
-                0.,
                 w,
                 cx,
             ));
@@ -798,7 +778,6 @@ impl Board {
                             .map(|r| self.usage_row(r, REQUESTS))
                             .collect()
                     },
-                    410.,
                     w,
                     cx,
                 ));
@@ -814,7 +793,6 @@ impl Board {
                                 .map(|r| self.usage_row(r, DAYS))
                                 .collect()
                         },
-                        340.,
                         w,
                         cx,
                     ))
@@ -863,7 +841,7 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
-    use super::{MODELS, model_label};
+    use super::{COST, DAYS, Labels, MODELS, PROJECTS, REQUESTS, SESSIONS, cost_cell, model_label};
 
     #[test]
     fn only_fast_model_rows_get_the_suffix() {
@@ -874,10 +852,46 @@ mod tests {
     }
 
     #[test]
-    fn model_breakdown_has_one_call_count_and_keeps_the_fast_surcharge() {
+    fn model_breakdown_has_one_call_count() {
         let keys: Vec<_> = MODELS.iter().map(|col| col.0).collect();
         assert!(keys.contains(&"calls"));
         assert!(!keys.contains(&"fast_calls"));
-        assert!(keys.contains(&"fast_surcharge_usd"));
+    }
+
+    #[test]
+    fn usage_tables_have_one_inclusive_amount_column() {
+        for spec in [MODELS, DAYS, PROJECTS, SESSIONS, REQUESTS] {
+            assert!(spec.contains(&COST));
+            assert!(!spec.iter().any(|col| col.0 == "fast_surcharge_usd"));
+        }
+    }
+
+    #[test]
+    fn fast_fee_is_included_in_the_total_and_does_not_affect_sorting() {
+        let labels = Labels::new("zh");
+        let mut row = serde_json::json!({"api_usd_known":2.5,"fast_surcharge_usd":1.5});
+        let fast = cost_cell(&row, &labels);
+        assert_eq!(fast.text, "$2.5000");
+        assert_eq!(fast.value, Some(2.5));
+        assert!(fast.hint.contains(&labels.get("fastSurchargeDescription")));
+        row["fast_surcharge_usd"] = 0.into();
+        let regular = cost_cell(&row, &labels);
+        assert!(regular.hint.is_empty());
+        assert_eq!(regular.value, fast.value);
+    }
+
+    #[test]
+    fn unconfirmed_fast_prices_explain_standard_rate_fallbacks() {
+        let labels = Labels::new("zh");
+        let row = serde_json::json!({
+            "api_usd_known": 1.25, "priced_calls": 1, "unknown_price_calls": 1,
+            "fast_standard_fallback_calls": 1, "unknown_fast_price_calls": 1,
+            "fast_surcharge_usd": 0.
+        });
+        let price = cost_cell(&row, &labels);
+        assert_eq!(price.value, Some(1.25));
+        assert_eq!(price.hint.matches("缺少").count(), 1);
+        assert!(price.hint.contains("1 次 Fast 调用缺少"));
+        assert!(price.hint.contains("1 次 Fast 调用按 Standard 基价暂估"));
     }
 }

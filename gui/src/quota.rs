@@ -7,39 +7,14 @@ use gpui_kit::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const USD: [Spec; 4] = [
-    ("used", "usedEstimate", 140.),
-    ("per_percent", "estimatePer1", 132.),
-    ("full", "fullQuotaEstimate", 154.),
-    ("remaining", "remainingQuotaEstimate", 155.),
-];
-const CREDIT: [Spec; 4] = [
-    ("used", "weightedUsedEstimate", 145.),
-    ("per_percent", "weightedEstimatePer1", 151.),
-    ("public_full", "publicRateFullEstimate", 164.),
-    ("full", "weightedFullEstimate", 164.),
-];
+const FULL_ESTIMATE: Spec = ("full", "fullQuotaEstimate", 154.);
 
-fn amount(row: &Value, key: &str, credit: bool) -> Option<f64> {
-    if credit {
-        let c = &row["credit_estimate"];
-        if key == "public_full" {
-            let n = num(&c["observed_points"]);
-            let public = num(&c["public_credits"]);
-            return (n > 0. && public > 0.).then(|| public * 100. / n);
-        }
-        c[key].as_f64()
+fn full_estimate(row: &Value, credit: bool) -> Cell {
+    let n = if credit {
+        row["credit_estimate"]["full"].as_f64()
     } else {
-        match key {
-            "used" => row["total"]["api_usd_known"].as_f64(),
-            "per_percent" => row["usd_per_percent"].as_f64(),
-            "full" => row["full_quota_usd"].as_f64(),
-            _ => row["remaining_quota_usd"].as_f64(),
-        }
-    }
-}
-fn estimate(row: &Value, key: &str, credit: bool) -> Cell {
-    let n = amount(row, key, credit);
+        row["full_quota_usd"].as_f64()
+    };
     let text = n
         .map(|x| {
             if credit {
@@ -48,9 +23,10 @@ fn estimate(row: &Value, key: &str, credit: bool) -> Cell {
                 format!("${x:.4}")
             }
         })
-        .unwrap_or("—".into());
+        .unwrap_or_else(|| "—".into());
     Cell::from(text).number(n)
 }
+
 impl Board {
     pub fn account_view(&self, cx: &mut Context<Self>) -> Div {
         let q = self.get(Slot::Account);
@@ -497,7 +473,6 @@ impl Board {
                         })
                         .collect()
                 },
-                342.,
                 w,
                 cx,
             ));
@@ -631,7 +606,6 @@ impl Board {
             return self.loading(source, cx);
         }
         let credit = self.prefs.credit;
-        let measures = if credit { CREDIT } else { USD };
         let mut spec = vec![];
         if !detail {
             spec.extend([
@@ -642,8 +616,8 @@ impl Board {
         spec.extend([
             ("fetched_at", "readTime", if detail { 206. } else { 176. }),
             ("used_percent", "usedQuota", 132.),
+            FULL_ESTIMATE,
         ]);
-        spec.extend(measures);
         if !detail {
             spec.push(("n", "snapshots", 100.));
         }
@@ -675,9 +649,7 @@ impl Board {
                             Cell::from(percent(&r["used_percent"]))
                                 .number(r["used_percent"].as_f64()),
                         );
-                        for (key, _, _) in measures {
-                            values.push(estimate(r, key, credit));
-                        }
+                        values.push(full_estimate(r, credit));
                         if !detail {
                             values.push(
                                 Cell::from(count(&r["observation_count"]))
@@ -693,7 +665,6 @@ impl Board {
                     })
                     .collect()
             },
-            390.,
             w,
             cx,
         );
@@ -821,7 +792,7 @@ impl Board {
             );
             body = body.child(note(
                 self.t(if credit {
-                    "creditUnitNote"
+                    "weightedCreditNote"
                 } else {
                     "usdUnitNote"
                 }),
@@ -856,22 +827,27 @@ impl Board {
                             cx,
                         )),
                 );
-                let mut metrics = row().gap_3().child(metric(
-                    self.t("usedQuota"),
-                    percent(&r["used_percent"]),
-                    accent(cx),
-                    String::new(),
-                    cx,
-                ));
-                for (key, label, _) in if credit { CREDIT } else { USD } {
-                    metrics = metrics.child(metric(
-                        self.t(label),
-                        estimate(r, key, credit).text,
+                let estimate = full_estimate(r, credit);
+                let metrics = row()
+                    .gap_3()
+                    .child(metric(
+                        note(self.t("usedQuota"), cx),
+                        percent(&r["used_percent"]),
                         cx.theme().foreground,
                         String::new(),
                         cx,
                     ))
-                }
+                    .child(metric(
+                        note(self.t(FULL_ESTIMATE.1), cx).text_color(accent(cx)),
+                        estimate.text,
+                        if estimate.value.is_some() {
+                            accent(cx)
+                        } else {
+                            cx.theme().muted_foreground
+                        },
+                        String::new(),
+                        cx,
+                    ));
                 let total = &r["total"];
                 let summary = [
                     format!("{} {}", count(&total["calls"]), self.t("calls")),
@@ -904,10 +880,10 @@ impl Board {
             }
             body = body.child(panel(cx).child(self.history_grid(false, w, cx)));
             for k in if credit {
-                &["creditConversionFormula", "creditHistoryHint"][..]
+                &["fullCreditFormula", "creditHistoryHint"][..]
             } else {
                 &[
-                    "conversionFormula",
+                    "fullUsdFormula",
                     "conversionLimitations",
                     "knownAmountWarning",
                     "historyRetentionHint",
@@ -917,5 +893,35 @@ impl Board {
             }
         }
         col().flex_1().min_h_0().gap_3().child(controls).child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::full_estimate;
+
+    #[test]
+    fn estimates_use_full_usd_and_weighted_credits() {
+        let row = serde_json::json!({
+            "full_quota_usd": 12.34567, "remaining_quota_usd": 7.,
+            "credit_estimate": {"full": 42.1256, "observed_points": 10., "public_credits": 9.}
+        });
+        let usd = full_estimate(&row, false);
+        assert_eq!(usd.text, "$12.3457");
+        assert_eq!(usd.value, Some(12.34567));
+        let credits = full_estimate(&row, true);
+        assert_eq!(credits.text, "42.13");
+        assert_eq!(credits.value, Some(42.1256));
+    }
+
+    #[test]
+    fn missing_estimates_are_not_zero_or_public_rate_fallbacks() {
+        let row =
+            serde_json::json!({"credit_estimate":{"observed_points":10., "public_credits":9.}});
+        for credit in [false, true] {
+            let estimate = full_estimate(&row, credit);
+            assert_eq!(estimate.text, "—");
+            assert_eq!(estimate.value, None);
+        }
     }
 }

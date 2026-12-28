@@ -6,11 +6,22 @@ use gpui_kit::component::Theme;
 pub(super) const HEADER_HEIGHT: f32 = 36.;
 pub(super) const TOOLBAR_HEIGHT: f32 = 50.;
 
-pub(super) fn row_height(name: &str) -> f32 {
+pub(super) enum GridHeight {
+    Fill,
+    Limit(f32),
+    AllRows,
+}
+
+pub(super) fn grid_heights(name: &str) -> (f32, GridHeight) {
     match name {
-        "sessions" | "projects" => 54.,
-        "models" | "requests" | "readings" => 40.,
-        _ => 44.,
+        "models" => (46., GridHeight::AllRows),
+        "sessions" | "projects" => (54., GridHeight::Fill),
+        "requests" => (46., GridHeight::Limit(410.)),
+        "projectDays" => (44., GridHeight::Limit(340.)),
+        "resetList" => (44., GridHeight::Limit(342.)),
+        "history" => (44., GridHeight::Limit(390.)),
+        "readings" => (40., GridHeight::Limit(390.)),
+        _ => (44., GridHeight::Fill),
     }
 }
 
@@ -28,7 +39,10 @@ pub(super) enum Decoration {
     Swatch(Hsla),
     Secondary(String),
     Badge(Tone),
-    Partial(String),
+    Cost {
+        fee: Option<String>,
+        warning: Option<String>,
+    },
 }
 
 pub(super) fn color(cx: &App, light: u32, dark: u32) -> Hsla {
@@ -174,8 +188,7 @@ impl Grid {
         if let Decoration::Badge(tone) = &cell.decoration {
             return line.child(tag(cell.text.clone(), *tone, cx));
         }
-        let cost = matches!(key, "api_usd_known" | "fast_surcharge_usd");
-        if cost && cell.value.is_none() {
+        if key == "api_usd_known" && cell.value.is_none() {
             return line.child(tag(cell.text.clone(), Tone::Amber, cx));
         }
         if let Decoration::Swatch(dot) = &cell.decoration {
@@ -250,7 +263,7 @@ impl Grid {
                     .child(cell.text.clone()),
             );
         }
-        let major = matches!(key, "api_usd_known" | "used");
+        let major = matches!(key, "api_usd_known" | "full") && cell.value.is_some();
         if major {
             line = line
                 .font_weight(FontWeight::SEMIBOLD)
@@ -260,8 +273,30 @@ impl Grid {
         } else if key == "notes" || cell.text == "—" || cell.value == Some(0.) {
             line = line.text_color(muted(cx));
         }
-        if matches!(cell.decoration, Decoration::Partial(_)) {
+        if cell.partial_price() {
             line = line.child(glyph("circle-alert", 14., Tone::Amber.colors(cx).0));
+        }
+        if let Decoration::Cost { fee: Some(fee), .. } = &cell.decoration {
+            return line.child(
+                col()
+                    .min_w_0()
+                    .text_right()
+                    .child(
+                        div()
+                            .truncate()
+                            .line_height(px(18.))
+                            .child(cell.text.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .line_height(px(15.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(muted(cx))
+                            .child(fee.clone()),
+                    ),
+            );
         }
         line.child(div().min_w_0().truncate().child(cell.text.clone()))
     }

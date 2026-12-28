@@ -280,7 +280,6 @@ impl Board {
                     self.t("speedMultipliers"),
                     &spec,
                     || self.speed_rates(data),
-                    0.,
                     w,
                     cx,
                 ));
@@ -295,7 +294,6 @@ impl Board {
                 format!("{} · {}", self.t("modelPrices"), self.t("edit")),
                 PRICES,
                 || self.price_rows(),
-                0.,
                 w,
                 cx,
             ));
