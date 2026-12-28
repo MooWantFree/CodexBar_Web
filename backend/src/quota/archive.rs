@@ -168,7 +168,6 @@ pub(super) fn timeline(
 pub struct QuotaPoint {
     pub at: f64,
     pub remaining: f64,
-    pub deadline: Option<f64>,
 }
 
 pub struct QuotaSeries {
@@ -213,11 +212,7 @@ pub(super) fn series(
                 });
                 series.len() - 1
             });
-            series[i].readings.push(QuotaPoint {
-                at,
-                remaining,
-                deadline: super::number(&w["resets_at"]),
-            });
+            series[i].readings.push(QuotaPoint { at, remaining });
         }
     }
     Ok(series)

@@ -121,34 +121,22 @@ impl Labels {
                 "履歴の概要",
             ),
             (
-                "historyPanHint",
-                "拖至边缘连续移动，点击细时间线跨月跳转",
-                "Drag to an edge to scroll, or click the thin bar to jump",
-                "端までドラッグしてスクロール、下のバーをクリックして移動",
-            ),
-            (
                 "timeRangeEmpty",
                 "该时段暂无读数",
                 "No readings in this range",
                 "この期間には記録がありません",
             ),
             (
-                "historyMoveHint",
-                "拖动蓝框平移，拖动主图微调",
-                "Drag the selection to move or the main chart for finer control",
-                "青枠をドラッグして移動、上のグラフで微調整",
-            ),
-            (
-                "moreResets",
-                "更多重置时间见下方记录",
-                "More reset times below",
-                "他のリセット時刻は下の履歴にあります",
-            ),
-            (
                 "includedFastFee",
                 "含 Fast 加价 {{amount}}",
                 "Incl. {{amount}} Fast fee",
                 "うち Fast 加算 {{amount}}",
+            ),
+            (
+                "usdEstimateBasis",
+                "按本地已定价调用的 API 单价和 Fast 倍率估算。\n日志不区分账号，不同额度窗口的用量可能重叠。",
+                "Uses API rates and Fast pricing for priced local calls.\nLogs span accounts. Quota windows can overlap.",
+                "ローカルの単価が判明した呼び出しに API 単価と Fast 倍率を適用します。\nログはアカウントを区別せず、各期間の使用量は重複する場合があります。",
             ),
             (
                 "weightedCreditNote",

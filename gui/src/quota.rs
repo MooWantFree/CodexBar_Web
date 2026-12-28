@@ -83,15 +83,17 @@ impl Board {
                 cx,
             ));
         } else if q["status"] != "ready" {
-            let message = self.labels.backend(txt(&q["message"]));
-            body = body.child(note(
-                if message.is_empty() {
-                    self.t("liveQuotaUnavailable")
-                } else {
-                    message
-                },
-                cx,
-            ));
+            if !self.host.service.config.offline || q["history_fetched_at"].is_null() {
+                let message = self.labels.backend(txt(&q["message"]));
+                body = body.child(note(
+                    if message.is_empty() {
+                        self.t("liveQuotaUnavailable")
+                    } else {
+                        message
+                    },
+                    cx,
+                ));
+            }
             if !q["history_fetched_at"].is_null() {
                 body = body.child(note(
                     format!(
@@ -274,60 +276,55 @@ impl Board {
     pub fn resets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let q = self.get(Slot::Account);
         let usage = self.reset_chart(cx);
-        let message = if let Some(t) = self.selected_reset {
-            self.labels.fill(
-                "selectedChooseAnotherTime",
-                &[(
-                    "time",
-                    t.with_timezone(&self.tz).format("%F %T").to_string(),
-                )],
-            )
+        let mut toolbar = row().gap_2().flex_wrap();
+        if let Some(time) = self.selected_reset {
+            let time = time.with_timezone(&self.tz).format("%F %T").to_string();
+            toolbar = toolbar
+                .child(hint(
+                    "selected-reset",
+                    note(format!("{time}  ·  {}", self.tz), cx).text_color(accent(cx)),
+                    self.labels
+                        .fill("selectedChooseAnotherTime", &[("time", time)]),
+                ))
+                .child(btn(
+                    "cancel",
+                    self.t("cancelSelection"),
+                    false,
+                    cx,
+                    |v, _, _| v.selected_reset = None,
+                ));
         } else {
-            self.labels
-                .fill("resetSelectionHint", &[("timezone", self.tz.to_string())])
-        };
-        let mut list = panel(cx)
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(title(self.t("quotaResetRecords")))
-                    .child(note(self.context_label(), cx))
-                    .child(div().flex_1())
-                    .child(
-                        btn(
-                            "refreshResets",
-                            self.t("refreshRecords"),
-                            false,
-                            cx,
-                            |v, w, cx| v.account(true, w, cx),
-                        )
-                        .disabled(self.results.pending(Slot::Account)),
-                    ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(note(message, cx).text_color(accent(cx)))
-                    .child(btn(
-                        "today",
-                        format!(
-                            "{}  ·  {}",
-                            self.t("reportingCutoff"),
-                            self.t("twoMinutesBeforeTheCurrentTime")
-                        ),
+            toolbar = toolbar.child(hint(
+                "reset-scope",
+                note(format!("{}  ·  {}", self.context_label(), self.tz), cx),
+                format!(
+                    "{}\n{}",
+                    self.labels
+                        .fill("resetSelectionHint", &[("timezone", self.tz.to_string())]),
+                    self.t("resetRangeWarning")
+                ),
+            ));
+        }
+        let mut list = panel(cx).child(
+            toolbar
+                .child(div().flex_1())
+                .child(
+                    btn("today", self.t("reportingCutoff"), false, cx, |v, w, cx| {
+                        v.select_reset(Utc::now() - Duration::minutes(2), w, cx)
+                    })
+                    .tooltip(self.t("twoMinutesBeforeTheCurrentTime")),
+                )
+                .child(
+                    btn(
+                        "refreshResets",
+                        self.t("refreshRecords"),
                         false,
                         cx,
-                        |v, w, cx| v.select_reset(Utc::now() - Duration::minutes(2), w, cx),
-                    ))
-                    .child(
-                        btn("cancel", self.t("cancelSelection"), false, cx, |v, _, _| {
-                            v.selected_reset = None
-                        })
-                        .disabled(self.selected_reset.is_none()),
-                    ),
-            );
+                        |v, w, cx| v.account(true, w, cx),
+                    )
+                    .disabled(self.results.pending(Slot::Account)),
+                ),
+        );
         if self.timeline.reset_times.is_empty() {
             list = list.child(note(self.t("noResetRecords"), cx));
         } else {
@@ -339,7 +336,7 @@ impl Board {
             ];
             list = list.child(self.grid(
                 "resetList",
-                self.t("resetHistory"),
+                self.t("quotaResetRecords"),
                 &spec,
                 || {
                     let mut resets =
@@ -389,11 +386,10 @@ impl Board {
                 cx,
             ));
         }
-        col().flex_1().min_h_0().child(
-            scroller("resets")
-                .child(usage)
-                .child(list.child(note(self.t("resetRangeWarning"), cx))),
-        )
+        col()
+            .flex_1()
+            .min_h_0()
+            .child(scroller("resets").child(usage).child(list))
     }
     fn estimation_note(&self, r: &Value) -> String {
         let mut messages = vec![];
@@ -561,7 +557,11 @@ impl Board {
                             Cell::from(percent(&r["used_percent"]))
                                 .number(r["used_percent"].as_f64()),
                         );
-                        values.push(full_estimate(r, credit));
+                        values.push(full_estimate(r, credit).note(self.t(if credit {
+                            "creditHistoryHint"
+                        } else {
+                            "historyRetentionHint"
+                        })));
                         if !detail {
                             values.push(
                                 Cell::from(count(&r["observation_count"]))
@@ -583,6 +583,9 @@ impl Board {
         if !detail {
             let page = self.history_page;
             let pages = (num(&data["total"]) as usize).div_ceil(20);
+            if page == 0 && pages <= 1 {
+                return table;
+            }
             table = table.child(
                 row()
                     .gap_2()
@@ -612,12 +615,8 @@ impl Board {
         let saved = report["saved"] == true || self.get(Slot::Account)["status"] != "ready";
         let mut controls = row().gap_2().flex_wrap();
         for (key, show) in [("unitUsd", false), ("unitCredit", true)] {
-            controls = controls.child(btn(
-                key,
-                self.t(key),
-                credit == show,
-                cx,
-                move |v, w, cx| {
+            controls = controls.child(
+                btn(key, self.t(key), credit == show, cx, move |v, w, cx| {
                     v.prefs.credit = show;
                     for s in [Slot::Value, Slot::History, Slot::Readings] {
                         v.results.invalidate(s);
@@ -626,8 +625,13 @@ impl Board {
                     v.tables.clear("readings");
                     v.save();
                     v.load_quota(w, cx);
-                },
-            ))
+                })
+                .tooltip(self.t(if show {
+                    "weightedCreditNote"
+                } else {
+                    "usdEstimateBasis"
+                })),
+            );
         }
         if !credit {
             controls = controls.child(self.price_toggle(cx));
@@ -702,15 +706,12 @@ impl Board {
                     })))
                     .child(note(self.context_label(), cx)),
             );
-            body = body.child(note(
-                self.t(if credit {
-                    "weightedCreditNote"
-                } else {
-                    "usdUnitNote"
-                }),
-                cx,
-            ));
-            for r in rows(report, "windows") {
+            let formula = if credit {
+                "fullCreditFormula"
+            } else {
+                "fullUsdFormula"
+            };
+            for (i, r) in rows(report, "windows").iter().enumerate() {
                 let status = if r["cycle_start_at"].is_null() {
                     "unknownStart"
                 } else if r["cycle_start_estimated"] == true {
@@ -749,16 +750,20 @@ impl Board {
                         String::new(),
                         cx,
                     ))
-                    .child(metric(
-                        note(self.t(FULL_ESTIMATE.1), cx).text_color(accent(cx)),
-                        estimate.text,
-                        if estimate.value.is_some() {
-                            accent(cx)
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                        String::new(),
-                        cx,
+                    .child(hint(
+                        ("quota-estimate", i),
+                        metric(
+                            note(self.t(FULL_ESTIMATE.1), cx).text_color(accent(cx)),
+                            estimate.text,
+                            if estimate.value.is_some() {
+                                accent(cx)
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            String::new(),
+                            cx,
+                        ),
+                        self.t(formula),
                     ));
                 let total = &r["total"];
                 let summary = [
@@ -791,18 +796,6 @@ impl Board {
                 body = body.child(note(self.labels.backend(msg), cx));
             }
             body = body.child(panel(cx).child(self.history_grid(false, w, cx)));
-            for k in if credit {
-                &["fullCreditFormula", "creditHistoryHint"][..]
-            } else {
-                &[
-                    "fullUsdFormula",
-                    "conversionLimitations",
-                    "knownAmountWarning",
-                    "historyRetentionHint",
-                ][..]
-            } {
-                body = body.child(note(self.t(k), cx));
-            }
         }
         col().flex_1().min_h_0().gap_3().child(controls).child(body)
     }

@@ -174,21 +174,8 @@ impl Board {
         col().gap_1().ml(px(44.)).child(area).child(
             row()
                 .justify_between()
-                .gap_3()
-                .child(note(date(frame.start), cx).flex_shrink_0())
-                .child(
-                    note(
-                        self.t(if global {
-                            "historyPanHint"
-                        } else {
-                            "historyMoveHint"
-                        }),
-                        cx,
-                    )
-                    .min_w_0()
-                    .truncate(),
-                )
-                .child(note(date(frame.end), cx).flex_shrink_0()),
+                .child(note(date(frame.start), cx))
+                .child(note(date(frame.end), cx)),
         )
     }
 }

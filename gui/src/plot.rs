@@ -160,8 +160,6 @@ impl Board {
         status = status.child(div().flex_1()).child(presets);
         let window = &series.data.window;
         let mut markers = vec![];
-        let mut reset_count = 0;
-        let mut resets = row().flex_wrap().gap_1();
         let records = rows(self.get(Slot::Account), "reset_records");
         let times = &self.timeline.reset_times;
         let from = times.partition_point(|(t, _)| *t <= datetime(view.start));
@@ -183,55 +181,18 @@ impl Board {
                     (bin + usize::from(samples[i].1.at < t)) as f32
                 });
             let marker = edge / BINS as f32;
-            if markers.last() != Some(&marker) {
-                markers.push(marker);
-            }
-            reset_count += 1;
-            if reset_count <= 5 {
-                resets = resets.child(btn(
-                    format!("marker-{i}"),
-                    format!(
-                        "{} {}",
-                        self.t("reset"),
-                        at.with_timezone(&self.tz).format("%m/%d %H:%M")
-                    ),
-                    self.selected_reset == Some(at),
-                    cx,
-                    move |v, w, cx| v.select_reset(at, w, cx),
-                ));
+            if markers.last().is_none_or(|&(x, _)| x != marker) {
+                markers.push((marker, at));
             }
         }
 
-        let mut body = panel(cx)
+        panel(cx)
             .child(header)
             .child(div().h(px(1.)).bg(cx.theme().border))
             .child(status)
             .child(self.chart_area(points, markers, false, cx))
             .child(self.time_axis(datetime(view.start), datetime(view.end), cx))
-            .child(self.navigator(series, cx));
-        if reset_count > 0 {
-            if reset_count > 5 {
-                resets = resets.child(note(self.t("moreResets"), cx));
-            }
-            body = body.child(resets);
-        }
-        let changes = &series.increases;
-        let start = changes.partition_point(|(t, _, _)| *t < view.start);
-        let end = changes.partition_point(|(t, _, _)| *t <= view.end);
-        for (time, before, after) in changes[start..end].iter().rev() {
-            body = body.child(note(
-                self.labels.fill(
-                    "sameCycleIncrease",
-                    &[
-                        ("time", self.date(&Value::from(*time))),
-                        ("before", percent(&Value::from(*before))),
-                        ("after", percent(&Value::from(*after))),
-                    ],
-                ),
-                cx,
-            ));
-        }
-        body
+            .child(self.navigator(series, cx))
     }
 
     fn time_axis(&self, start: DateTime<Utc>, end: DateTime<Utc>, cx: &App) -> Div {
@@ -247,10 +208,51 @@ impl Board {
             .child(note(dt(end), cx))
     }
 
+    fn reset_marker(&self, (x, at): (f32, DateTime<Utc>), cx: &mut Context<Self>) -> Stateful<Div> {
+        let label = format!(
+            "{} {}",
+            self.t("reset"),
+            at.with_timezone(&self.tz).format("%F %T")
+        );
+        let selected = self.selected_reset == Some(at);
+        let target = row()
+            .absolute()
+            .left(relative(x))
+            .top_0()
+            .ml(px(-5.))
+            .w(px(10.))
+            .h_full()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(0xef9542).opacity(0.18)))
+            .child(
+                div()
+                    .h_full()
+                    .w(px(if selected { 4. } else { 2. }))
+                    .bg(rgb(0xef9542)),
+            );
+        hint(
+            ("reset-marker", at.timestamp() as usize),
+            target,
+            label.clone(),
+        )
+        .role(Role::Button)
+        .aria_label(label)
+        .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+            // The marker moves along with a drag that starts on it.
+            if let ClickEvent::Mouse(e) = e
+                && (e.up.position.x - e.down.position.x).abs() > px(3.)
+            {
+                return;
+            }
+            v.select_reset(at, w, cx);
+        }))
+    }
+
     fn chart_area(
         &self,
         points: Vec<Sample>,
-        markers: Vec<f32>,
+        markers: Vec<(f32, DateTime<Utc>)>,
         cycle: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -307,12 +309,6 @@ impl Board {
                             },
                         ));
                     }
-                    for x in markers {
-                        w.paint_quad(fill(
-                            Bounds::new(point_at(x, 1.), size(px(2.), b.size.height)),
-                            rgb(0xef9542),
-                        ));
-                    }
                 }
                 let Some(s) = paint.get(index) else { return };
                 w.paint_quad(fill(
@@ -331,9 +327,11 @@ impl Board {
         let area = div()
             .id("quota-plot")
             .track_focus(&self.plot_focus)
+            .relative()
             .h(px(156.))
             .w_full()
             .child(chart)
+            .children(markers.into_iter().map(|m| self.reset_marker(m, cx)))
             .when(!cycle, |d| {
                 d.cursor(if self.timeline.dragging() {
                     CursorStyle::ClosedHand

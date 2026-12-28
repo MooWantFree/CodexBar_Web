@@ -124,6 +124,9 @@ impl Board {
             .small()
             .icon(Icon::default().path("icons/calendar-days.svg"))
             .label(label)
+            .when(range.exact.is_some(), |b| {
+                b.tooltip(self.t("exactRangeHint"))
+            })
             .when(range.days.is_none() || self.custom, |b| b.primary())
             .when(range.days.is_some() && !self.custom, |b| b.ghost());
         Popover::new("date-range")
@@ -217,7 +220,7 @@ impl Board {
                     .pt_2()
                     .child(fields),
             )
-            .when(whole, |d| {
+            .when(whole && self.prefs.cutoff() != NaiveTime::MIN, |d| {
                 d.child(note(self.day_description(self.prefs.cutoff()), cx))
             })
             .when_some(invalid, |d, e| {
@@ -230,10 +233,9 @@ impl Board {
         let period = &self.prefs.range;
         if let Some([a, b]) = &period.exact {
             return format!(
-                "{}  →  {}   ·   {}",
+                "{}  →  {}",
                 self.date(&a.clone().into()),
                 self.date(&b.clone().into()),
-                self.t("exactRangeHint")
             );
         }
         if period.is_whole()

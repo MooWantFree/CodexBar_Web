@@ -61,7 +61,6 @@ pub(super) fn bins(points: &[QuotaPoint], span: Span, count: usize) -> Vec<(usiz
 pub(super) struct Series {
     pub data: QuotaSeries,
     frame_start: Option<f64>,
-    pub increases: Vec<(f64, f64, f64)>,
     width: f64,
     // None follows the latest reading. Historical selections stay put.
     end: Option<f64>,
@@ -79,15 +78,12 @@ impl Series {
             .into_iter()
             .find(|w| *w <= preferred && *w < available)
             .unwrap_or(preferred);
-        let mut series = Self {
+        Self {
             data,
             width,
             end: None,
             frame_start: None,
-            increases: vec![],
-        };
-        series.update(0);
-        series
+        }
     }
 
     pub fn domain(&self) -> Span {
@@ -103,19 +99,6 @@ impl Series {
         let domain = self.domain();
         let len = self.width.min(domain.len());
         domain.place(self.end.unwrap_or(domain.end) - len, len)
-    }
-
-    fn update(&mut self, old_count: usize) {
-        let points = &self.data.readings;
-        for pair in points[old_count.saturating_sub(1)..].windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if b.remaining > a.remaining
-                && a.deadline == b.deadline
-                && b.deadline.is_some_and(|d| b.at < d)
-            {
-                self.increases.push((b.at, a.remaining, b.remaining));
-            }
-        }
     }
 
     // Keep the overview at four times the detail scale, independent of archive
@@ -230,9 +213,7 @@ impl Timeline {
                 s.data.window["limit_id"] == update.window["limit_id"]
                     && s.data.window["window_minutes"] == update.window["window_minutes"]
             }) {
-                let old = existing.data.readings.len();
                 existing.data.readings.extend(update.readings);
-                existing.update(old);
             } else {
                 self.series.push(Series::new(update));
             }
@@ -373,11 +354,7 @@ mod tests {
             window: json!({"limit_id":"codex", "window_minutes":minutes}),
             readings: times
                 .iter()
-                .map(|&at| QuotaPoint {
-                    at,
-                    remaining: 50.,
-                    deadline: None,
-                })
+                .map(|&at| QuotaPoint { at, remaining: 50. })
                 .collect(),
         }
     }
