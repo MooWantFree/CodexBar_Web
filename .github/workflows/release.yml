@@ -122,6 +122,20 @@ jobs:
             test -s "$file"
           done
           sha256sum "${files[@]}" > SHA256SUMS.txt
+
+          # An older build must not publish after the tag has moved again.
+          current=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::error::The release tag no longer points to this build."
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" --json tagName > /dev/null 2>&1; then
+            # Keep the release URL and edited notes. Publish checksums last.
+            gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+            gh release upload "$GITHUB_REF_NAME" --clobber SHA256SUMS.txt
+            exit 0
+          fi
+
           options=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             options+=(--prerelease)
