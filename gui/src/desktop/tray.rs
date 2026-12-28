@@ -4,7 +4,7 @@ use super::{Command, Desktop};
 use crate::locale::Labels;
 use anyhow::Result;
 #[cfg(windows)]
-use gpui_kit::{AnyWindowHandle, AsyncApp};
+use gpui_kit::{AnyWindowHandle, AppContext, AsyncApp};
 use gpui_kit::{App, AssetSource, DevicePixels, SvgRenderer, SvgSize, size};
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -125,7 +125,7 @@ impl Tray {
                     return;
                 };
                 let cmd = match button {
-                    MouseButton::Left => Command::Quick,
+                    MouseButton::Left => Command::TrayQuick(rect),
                     MouseButton::Right => Command::TrayMenu(rect),
                     _ => return,
                 };
@@ -153,6 +153,46 @@ impl Tray {
     pub(super) fn dismiss(&mut self, cx: &mut App) {
         if let Some(window) = self.popup.take() {
             let _ = window.update(cx, |_, w, _| w.remove_window());
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn show_today(
+        &mut self,
+        rect: tray_icon::Rect,
+        host: &Desktop,
+        cx: &mut AsyncApp,
+    ) {
+        let task = cx.update(|cx| {
+            self.dismiss(cx);
+            let options = popup::options(
+                rect,
+                crate::quick::panel_size(host.service.config.offline),
+                cx,
+            );
+            let host = host.clone();
+            gpui_kit::open_window(options, cx, move |w, cx| {
+                w.set_window_title("Codex Report · Today");
+                let board = cx.new(|cx| {
+                    let board = crate::Board::new(host, true, w, cx);
+                    cx.observe_window_activation(w, |_, w, _| {
+                        if !w.is_window_active() {
+                            w.remove_window();
+                        }
+                    })
+                    .detach();
+                    board
+                });
+                w.activate_window();
+                board
+            })
+        });
+        match task.await {
+            Ok((window, _)) => self.popup = Some(window),
+            Err(error) => {
+                eprintln!("Today popup: {error}");
+                host.send(Command::Quick);
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::{Board, grid::*, model::*, view::*};
 use chrono::{DateTime, Duration, Utc};
 use gpui_kit::{
-    component::{ActiveTheme, Disableable},
+    component::{ActiveTheme, Disableable, Icon},
     *,
 };
 use serde_json::Value;
@@ -55,11 +55,48 @@ impl Board {
     pub fn account_view(&self, cx: &mut Context<Self>) -> Div {
         let q = self.get(Slot::Account);
         let busy = self.results.pending(Slot::Account) || self.results.pending(Slot::Scan);
-        let mut body = col().gap_2().p_2().child(title(if q["status"] == "ready" {
+        let refresh = |cx: &mut Context<Self>| {
+            btn(
+                "account-refresh",
+                self.t(if busy { "reading" } else { "refreshQuota" }),
+                false,
+                cx,
+                |v, w, cx| v.account(true, w, cx),
+            )
+            .disabled(busy)
+        };
+        let account = if q["status"] == "ready" {
             q["plan_type"].as_str().unwrap_or("Codex").to_uppercase()
         } else {
             self.t("currentAccount")
-        }));
+        };
+        let mut body = if self.quick {
+            let mut heading = row().gap_2().child(title(if q["status"] == "ready" {
+                self.t("quotaLeft")
+            } else {
+                account.clone()
+            }));
+            if q["status"] == "ready" {
+                heading = heading.child(
+                    div()
+                        .rounded_md()
+                        .bg(subtle(cx))
+                        .px_2()
+                        .py(px(2.))
+                        .text_color(accent(cx))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(account),
+                );
+            }
+            col().gap_2().child(
+                heading
+                    .child(div().flex_1())
+                    .child(refresh(cx).icon(Icon::default().path("icons/refresh-cw.svg"))),
+            )
+        } else {
+            col().gap_2().p_2().child(title(account))
+        };
         if q.is_null() {
             body = body.child(note(
                 self.t(if busy {
@@ -215,16 +252,11 @@ impl Board {
                 body = body.child(note(self.t(label), cx));
             }
         }
-        body.child(
-            btn(
-                "account-refresh",
-                self.t(if busy { "reading" } else { "refreshQuota" }),
-                false,
-                cx,
-                |v, w, cx| v.account(true, w, cx),
-            )
-            .disabled(busy),
-        )
+        if self.quick {
+            body
+        } else {
+            body.child(refresh(cx))
+        }
     }
     pub fn select_reset(&mut self, time: DateTime<Utc>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(start) = self.selected_reset.take() {

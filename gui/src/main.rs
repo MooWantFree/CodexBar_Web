@@ -6,6 +6,7 @@ mod grid;
 mod locale;
 mod model;
 mod plot;
+mod quick;
 mod quota;
 mod settings;
 #[cfg(test)]

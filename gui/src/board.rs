@@ -25,6 +25,7 @@ use std::{
 pub struct Board {
     pub host: Desktop,
     pub quick: bool,
+    pub quick_focus: Option<FocusHandle>,
     pub prefs: Preferences,
     pub labels: Labels,
     pub tz: Tz,
@@ -104,6 +105,11 @@ impl Board {
         let home = entry(host.service.home().to_string_lossy().into_owned(), w, cx);
         let mut view = Self {
             quick,
+            quick_focus: quick.then(|| {
+                let focus = cx.focus_handle();
+                w.focus(&focus, cx);
+                focus
+            }),
             host,
             prefs,
             labels,

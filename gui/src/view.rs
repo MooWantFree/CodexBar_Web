@@ -1,5 +1,4 @@
-use crate::{Board, desktop::Command, model::*};
-use chrono::Utc;
+use crate::{Board, model::*};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -396,7 +395,7 @@ impl Board {
         }
         bar.child(meta)
     }
-    fn banner(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Div {
         let scan = self.host.service.status.read().unwrap()["scan"].clone();
         let mut msg = self.error.clone();
         if msg.is_empty() && scan["state"] == "error" {
@@ -447,76 +446,13 @@ impl Board {
             .child(self.sidebar(cx))
             .child(body.child(content))
     }
-    fn quick_panel(&self, cx: &mut Context<Self>) -> Div {
-        let total = &self.get(Slot::Summary)["total"];
-        let mut summary = panel(cx).child(title(format!(
-            "{}  ·  {}",
-            self.t("quick"),
-            Utc::now().with_timezone(&self.tz).format("%m/%d")
-        )));
-        for (label, value) in [
-            ("input", count(&total["input_tokens"])),
-            ("output", count(&total["output_tokens"])),
-            (
-                "apiEquivalent",
-                price_label(total, "api_usd_known", &self.t("unknown")),
-            ),
-        ] {
-            summary = summary.child(
-                row()
-                    .justify_between()
-                    .child(note(self.t(label), cx))
-                    .child(title(value)),
-            );
-        }
-        let hours = rows(self.get(Slot::Summary), "hourly");
-        let peak = hours
-            .iter()
-            .map(|v| num(&v["total_tokens"]))
-            .fold(1., f64::max);
-        let bars = row()
-            .h(px(44.))
-            .items_end()
-            .gap_1()
-            .children(hours.iter().enumerate().map(|(i, r)| {
-                hint(
-                    ("hour", i),
-                    div()
-                        .flex_1()
-                        .rounded_sm()
-                        .bg(accent(cx))
-                        .h(px((num(&r["total_tokens"]) / peak * 44.).max(2.) as f32)),
-                    format!("{} · {} Token", txt(&r["key"]), count(&r["total_tokens"])),
-                )
-            }));
-        col()
-            .size_full()
-            .p_3()
-            .gap_2()
-            .child(
-                scroller("quick")
-                    .child(self.account_view(cx))
-                    .child(summary.child(bars))
-                    .child(self.banner(cx)),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .child(self.scan_button(cx))
-                    .child(btn("open", self.t("open"), false, cx, |v, w, _| {
-                        v.host.send(Command::Open);
-                        w.remove_window();
-                    })),
-            )
-    }
 }
 impl Render for Board {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.quick {
-            self.quick_panel(cx)
-        } else {
-            self.render_main(w, cx)
-        };
+        if self.quick {
+            return self.quick_panel(cx);
+        }
+        let content = self.render_main(w, cx);
         div()
             .size_full()
             .text_size(px(14.))

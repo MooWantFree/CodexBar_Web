@@ -16,6 +16,8 @@ pub enum Command {
     Quit,
     #[cfg(windows)]
     TrayMenu(tray_icon::Rect),
+    #[cfg(windows)]
+    TrayQuick(tray_icon::Rect),
     LocalChange,
     Language,
 }
@@ -33,10 +35,7 @@ impl Desktop {
     }
 }
 
-fn bounds(p: &Preferences, quick: bool, cx: &App) -> WindowBounds {
-    if quick {
-        return WindowBounds::centered(None, size(px(396.), px(538.)), cx);
-    }
+fn bounds(p: &Preferences, cx: &App) -> WindowBounds {
     if let Some([x, y, w, h]) = p.bounds {
         let b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         if w >= 960.
@@ -62,7 +61,15 @@ fn open(
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Board>)>> {
     let options = WindowOptions {
-        window_bounds: Some(bounds(&host.prefs.borrow(), quick, cx)),
+        window_bounds: Some(if quick {
+            WindowBounds::centered(
+                None,
+                crate::quick::panel_size(host.service.config.offline),
+                cx,
+            )
+        } else {
+            bounds(&host.prefs.borrow(), cx)
+        }),
         window_min_size: Some(if quick {
             size(px(366.), px(396.))
         } else {
@@ -149,6 +156,12 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
                     cx.update(|cx| tray.dismiss(cx));
                 }
                 match cmd {
+                    #[cfg(windows)]
+                    Command::TrayQuick(rect) => {
+                        if let Some(tray) = &mut tray {
+                            tray.show_today(rect, &host, cx).await;
+                        }
+                    }
                     #[cfg(windows)]
                     Command::TrayMenu(rect) => {
                         if let Some(tray) = &mut tray {

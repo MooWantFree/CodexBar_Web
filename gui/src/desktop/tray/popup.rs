@@ -22,13 +22,18 @@ fn menu_size() -> Size<Pixels> {
     size(px(WIDTH), px(HEIGHT))
 }
 
-fn position(icon: Rect, scale: f32, work: Bounds<Pixels>) -> Bounds<Pixels> {
+fn position(
+    icon: Rect,
+    scale: f32,
+    work: Bounds<Pixels>,
+    requested: Size<Pixels>,
+) -> Bounds<Pixels> {
     let x = icon.position.x as f32 / scale;
     let y = icon.position.y as f32 / scale;
     let width = icon.size.width as f32 / scale;
     let height = icon.size.height as f32 / scale;
-    let size = menu_size();
     let work = work.inset(px(GAP));
+    let size = requested.min(&work.size);
     let mut left = px(x + width / 2.) - size.width / 2.;
     let mut top = px(y - GAP) - size.height;
     if px(x + width) <= work.left() {
@@ -47,7 +52,7 @@ fn position(icon: Rect, scale: f32, work: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(origin, size)
 }
 
-fn options(rect: Rect, cx: &App) -> WindowOptions {
+pub(super) fn options(rect: Rect, requested: Size<Pixels>, cx: &App) -> WindowOptions {
     let center = POINT {
         x: (rect.position.x + rect.size.width as f64 / 2.).round() as i32,
         y: (rect.position.y + rect.size.height as f64 / 2.).round() as i32,
@@ -73,8 +78,8 @@ fn options(rect: Rect, cx: &App) -> WindowOptions {
         .or_else(|| cx.primary_display());
     let bounds = display
         .as_ref()
-        .map(|d| WindowBounds::Windowed(position(rect, scale, d.visible_bounds())))
-        .unwrap_or_else(|| WindowBounds::centered(None, menu_size(), cx));
+        .map(|d| WindowBounds::Windowed(position(rect, scale, d.visible_bounds(), requested)))
+        .unwrap_or_else(|| WindowBounds::centered(None, requested, cx));
     WindowOptions {
         window_bounds: Some(bounds),
         display_id: display.map(|d| d.id()),
@@ -101,7 +106,7 @@ pub(super) fn open(
     let names = ACTIONS.map(|(label, _, _)| SharedString::from(labels.get(label)));
     let theme = prefs.theme.clone();
     let sender = host.sender.clone();
-    cx.open_window(options(rect, cx), move |w, cx| {
+    cx.open_window(options(rect, menu_size(), cx), move |w, cx| {
         w.set_window_title("Codex Report · Menu");
         let popup = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -113,6 +118,7 @@ pub(super) fn open(
             })
             .detach();
             Popup {
+                rect,
                 names,
                 theme,
                 sender,
@@ -126,6 +132,7 @@ pub(super) fn open(
 }
 
 pub(super) struct Popup {
+    rect: Rect,
     names: [SharedString; ACTIONS.len()],
     theme: String,
     sender: async_channel::Sender<Command>,
@@ -146,7 +153,11 @@ fn step(current: Option<usize>, backwards: bool) -> usize {
 impl Popup {
     fn invoke(&self, index: usize, w: &mut Window) {
         w.remove_window();
-        let _ = self.sender.try_send(ACTIONS[index].2);
+        let command = match ACTIONS[index].2 {
+            Command::Quick => Command::TrayQuick(self.rect),
+            other => other,
+        };
+        let _ = self.sender.try_send(command);
     }
     fn key_down(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
@@ -286,7 +297,7 @@ impl Render for Popup {
 
 #[cfg(test)]
 mod tests {
-    use super::{ACTIONS, GAP, position, step};
+    use super::{ACTIONS, GAP, menu_size, position, step};
     use gpui_kit::{Bounds, point, px, size};
     use tray_icon::{
         Rect,
@@ -303,21 +314,42 @@ mod tests {
     #[test]
     fn anchors_above_taskbar_at_double_scale() {
         let work = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
-        let p = position(icon(3000., 2090.), 2., work);
+        let p = position(icon(3000., 2090.), 2., work, menu_size());
         assert_eq!(p.bottom(), work.bottom() - px(GAP));
         assert_eq!(p.center().x, px(1508.));
     }
     #[test]
     fn stays_inside_side_and_top_taskbars_on_negative_displays() {
         let work = Bounds::new(point(px(-1240.), px(48.)), size(px(1240.), px(900.)));
-        let left = position(icon(-1912., 630.), 1.5, work);
+        let left = position(icon(-1912., 630.), 1.5, work, menu_size());
         assert_eq!(left.left(), work.left() + px(GAP));
-        let top = position(icon(-40., 22.), 1.5, work);
+        let top = position(icon(-40., 22.), 1.5, work, menu_size());
         assert_eq!(top.top(), work.top() + px(GAP));
         assert_eq!(top.right(), work.right() - px(GAP));
-        let corner = position(icon(1., 1410.), 1.5, work);
+        let corner = position(icon(1., 1410.), 1.5, work, menu_size());
         assert_eq!(corner.right(), work.right() - px(GAP));
         assert_eq!(corner.bottom(), work.bottom() - px(GAP));
+    }
+    #[test]
+    fn today_is_anchored_and_fits_a_short_work_area() {
+        let work = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(480.)));
+        let p = position(icon(1910., 988.), 2., work, crate::quick::panel_size(false));
+        assert_eq!(p.top(), px(GAP));
+        assert_eq!(p.bottom(), work.bottom() - px(GAP));
+        assert_eq!(p.right(), work.right() - px(GAP));
+        assert_eq!(p.size.width, crate::quick::panel_size(false).width);
+    }
+    #[test]
+    fn today_and_menu_share_an_anchor_on_a_bottom_taskbar() {
+        let work = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
+        let icon = icon(3000., 2090.);
+        let menu = position(icon, 2., work, menu_size());
+        for offline in [true, false] {
+            let today = position(icon, 2., work, crate::quick::panel_size(offline));
+            assert_eq!(today.center().x, menu.center().x);
+            assert_eq!(today.bottom(), menu.bottom());
+            assert!(today.bottom() < px(2090. / 2.));
+        }
     }
     #[test]
     fn keyboard_wraps_between_report_and_app_controls() {
