@@ -1,7 +1,12 @@
 use crate::{Board, grid::*, locale::Labels, model::*, view::*};
 use codex_report::range::Range;
 use gpui_kit::{
-    component::{ActiveTheme, input::Input, tooltip::Tooltip},
+    component::{
+        ActiveTheme,
+        input::Input,
+        scroll::{Scrollbar, ScrollbarMode},
+        tooltip::Tooltip,
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -143,6 +148,115 @@ impl TrendLayout {
             stacked: track < TRACK_MIN,
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum TrendWheel {
+    Page,
+    Chart(Pixels),
+    Release,
+}
+
+fn trend_wheel(
+    focused: bool,
+    current: Pixels,
+    max: Pixels,
+    row_height: Pixels,
+    delta: ScrollDelta,
+) -> TrendWheel {
+    // Line wheels step through whole chart rows. Trackpads keep their pixel deltas.
+    let delta = delta.pixel_delta(row_height);
+    if !focused || max <= px(0.) || delta.y.abs() <= delta.x.abs() {
+        return TrendWheel::Page;
+    }
+    let next = (current + delta.y).clamp(-max, px(0.));
+    if next == current {
+        // Stay with the page even if the user reverses direction over the chart.
+        TrendWheel::Release
+    } else {
+        TrendWheel::Chart(next)
+    }
+}
+
+fn overview_trend_list(
+    chart: UniformList,
+    scroll: &UniformListScrollHandle,
+    focus: &FocusHandle,
+    row_height: Pixels,
+    viewport: Pixels,
+    cx: &mut Context<Board>,
+) -> Stateful<Div> {
+    let hover_focus = focus.clone();
+    let wheel_focus = focus.clone();
+    let handle = scroll.0.borrow().base_handle.clone();
+    let keys = handle.clone();
+    div()
+        .id("overview-trend-list")
+        .relative()
+        .h(viewport)
+        .role(Role::ScrollView)
+        .track_focus(focus)
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(move |inside, w, cx| {
+            if !inside && hover_focus.is_focused(w) {
+                w.blur(cx);
+            }
+        })
+        .on_scroll(cx.listener(move |_, event: &ScrollEvent, w, cx| {
+            let pos = handle.offset();
+            match trend_wheel(
+                wheel_focus.is_focused(w),
+                pos.y,
+                handle.max_offset().y,
+                row_height,
+                event.delta,
+            ) {
+                TrendWheel::Page => {}
+                TrendWheel::Release => w.blur(cx),
+                TrendWheel::Chart(y) => {
+                    handle.set_offset(point(pos.x, y));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+        }))
+        .on_key_down(cx.listener(move |_, event: &KeyDownEvent, w, cx| {
+            let pos = keys.offset();
+            let bottom = -keys.max_offset().y;
+            let y = match event.keystroke.key.as_str() {
+                "up" => pos.y + row_height,
+                "down" => pos.y - row_height,
+                "pageup" => pos.y + viewport,
+                "pagedown" => pos.y - viewport,
+                "home" => px(0.),
+                "end" => bottom,
+                "escape" => {
+                    w.blur(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            };
+            keys.set_offset(point(pos.x, y.clamp(bottom, px(0.))));
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        // Disable UniformList's automatic wheel listener. The tracked offset
+        // still drives virtualized rows and the independently draggable thumb.
+        .child(chart.track_scroll(scroll).overflow_hidden())
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(-PANEL_INSET)
+                .w(Scrollbar::width())
+                .child(
+                    Scrollbar::vertical(scroll)
+                        .viewport_from_layout()
+                        .mode(ScrollbarMode::Always),
+                ),
+        )
 }
 
 fn master_width(available: f32, split: f32) -> f32 {
@@ -500,7 +614,7 @@ impl Board {
         }
         strip
     }
-    fn trends(&self, slot: Slot, width: f32, cx: &mut Context<Self>) -> Div {
+    fn trends(&self, slot: Slot, width: f32, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let projects = slot == Slot::Projects;
         let report = self.get(slot);
         let key = if projects {
@@ -677,19 +791,45 @@ impl Board {
         if items.is_empty() {
             return chart_box.child(note(self.t("noRecordsInThisDateRange"), cx));
         }
-        chart_box = chart_box.child(
-            div()
-                .h(px(items.len().min(visible) as f32 * height))
-                .child(chart),
-        );
+        let viewport = px(height) * items.len().min(visible);
+        let mut tip = "moreTrends";
+        let mut active = false;
+        if slot == Slot::Summary && items.len() > visible {
+            let (scroll, focus) = w
+                .use_keyed_state(format!("overview-trends-{key}"), cx, |_, cx| {
+                    (
+                        UniformListScrollHandle::new(),
+                        cx.focus_handle().tab_stop(true),
+                    )
+                })
+                .read(cx)
+                .clone();
+            active = focus.is_focused(w);
+            tip = if active {
+                "trendScrolling"
+            } else {
+                "trendClick"
+            };
+            chart_box = chart_box
+                .when(active, |panel| panel.border_color(accent(cx)))
+                .child(
+                    overview_trend_list(chart, &scroll, &focus, px(height), viewport, cx)
+                        .aria_label(format!(
+                            "{} · {}",
+                            self.t("totalToken"),
+                            self.t("tableAmount")
+                        ))
+                        .when(!active, |list| list.cursor_pointer()),
+                );
+        } else {
+            chart_box = chart_box.child(div().h(viewport).child(chart));
+        }
         if items.len() > visible {
-            chart_box = chart_box.child(note(
-                self.labels.fill(
-                    "moreTrends",
-                    &[("count", count(&(items.len() as u64).into()))],
-                ),
-                cx,
-            ));
+            let message = self
+                .labels
+                .fill(tip, &[("count", count(&(items.len() as u64).into()))]);
+            chart_box =
+                chart_box.child(note(message, cx).when(active, |d| d.text_color(accent(cx))));
         }
         let mut legend = row().flex_wrap().gap_3();
         for m in rows(report, "models") {
@@ -741,7 +881,7 @@ impl Board {
         col().flex_1().min_h_0().child(
             scroller("overview")
                 .child(self.kpis(&data["total"], w, cx))
-                .child(self.trends(Slot::Summary, content_width(w), cx))
+                .child(self.trends(Slot::Summary, content_width(w), w, cx))
                 .child(table),
         )
     }
@@ -986,7 +1126,7 @@ impl Board {
                 .child(summary);
             body = body
                 .child(summary)
-                .child(self.trends(slot, detail_width, cx));
+                .child(self.trends(slot, detail_width, w, cx));
             if sessions {
                 body = body.child(self.grid(
                     "requests",
@@ -1016,7 +1156,7 @@ impl Board {
                         w,
                         cx,
                     ))
-                    .child(self.trends(Slot::Projects, detail_width, cx));
+                    .child(self.trends(Slot::Projects, detail_width, w, cx));
             }
         }
         right = right.child(body);
@@ -1106,6 +1246,41 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::{COST, DAYS, Labels, MODELS, PROJECTS, REQUESTS, SESSIONS, cost_cell, model_label};
+    use super::{TrendWheel::*, trend_wheel};
+    use gpui_kit::{ScrollDelta, point, px};
+
+    #[test]
+    fn overview_wheel_only_scrolls_an_activated_chart_until_its_edge() {
+        let row = px(28.);
+        let max = row * (87usize - 9);
+        let down = ScrollDelta::Lines(point(0., -3.));
+        let up = ScrollDelta::Lines(point(0., 3.));
+        assert_eq!(trend_wheel(false, px(0.), max, row, down), Page);
+        assert_eq!(trend_wheel(true, px(0.), px(0.), row, down), Page);
+        assert_eq!(trend_wheel(true, px(0.), max, row, down), Chart(px(-84.)));
+        assert_eq!(trend_wheel(true, -max + row, max, row, down), Chart(-max));
+        assert_eq!(trend_wheel(true, -max, max, row, down), Release);
+        assert_eq!(trend_wheel(false, -max, max, row, up), Page);
+        assert_eq!(trend_wheel(true, -row, max, row, up), Chart(px(0.)));
+        assert_eq!(trend_wheel(true, px(0.), max, row, up), Release);
+    }
+
+    #[test]
+    fn overview_preserves_precise_wheel_steps_and_ignores_horizontal_input() {
+        let scroll = |x, y| {
+            trend_wheel(
+                true,
+                px(-28.),
+                px(200.),
+                px(28.),
+                ScrollDelta::Pixels(point(px(x), px(y))),
+            )
+        };
+        assert_eq!(scroll(0., -2.5), Chart(px(-30.5)));
+        assert_eq!(scroll(0.5, 1.25), Chart(px(-26.75)));
+        assert_eq!(scroll(8., 0.5), Page);
+        assert_eq!(scroll(0., 0.), Page);
+    }
 
     #[test]
     fn trend_tracks_remain_comparable_after_drag_or_resize() {

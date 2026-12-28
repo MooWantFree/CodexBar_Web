@@ -116,6 +116,18 @@ impl Labels {
                 "スクロールで全 {{count}} 件を表示",
             ),
             (
+                "trendClick",
+                "共 {{count}} 条 · 点击图表后用滚轮浏览",
+                "{{count}} entries · Click the chart to scroll through them",
+                "全 {{count}} 件 · グラフをクリックしてからスクロール",
+            ),
+            (
+                "trendScrolling",
+                "共 {{count}} 条 · 移出图表或按 Esc 恢复页面滚动",
+                "{{count}} entries · Move the pointer off the chart or press Esc to scroll the page",
+                "全 {{count}} 件 · グラフの外にポインターを移動するか、Esc キーでページのスクロールに戻ります",
+            ),
+            (
                 "expandSession",
                 "展开会话",
                 "Expand session",
