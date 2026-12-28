@@ -284,7 +284,11 @@ impl TableDelegate for Grid {
         let selected = self.active_row(r);
         div()
             .id(("report-row", r))
-            .bg(if selected { subtle(cx) } else { surface(cx) })
+            .bg(if selected {
+                subtle(cx)
+            } else {
+                crate::view::surface(cx)
+            })
             .border_color(if r + 1 == self.rows.len() && !self.overflows() {
                 transparent_black()
             } else {

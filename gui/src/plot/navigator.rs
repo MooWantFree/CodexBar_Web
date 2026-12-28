@@ -19,7 +19,7 @@ impl Board {
         let bars = bins(&series.data.readings, frame, OVERVIEW_BINS);
         let blue = accent(cx);
         let muted = cx.theme().muted_foreground;
-        let surface = bg(cx);
+        let track_bg = bg(cx);
         let grip = cx.theme().background;
         let scrolling = self.timeline.scrolling();
         let owner = cx.weak_entity();
@@ -85,7 +85,7 @@ impl Board {
                 };
                 let left = frame.fraction(selection.start) * width;
                 let right = frame.fraction(selection.end) * width;
-                w.paint_quad(quad(0., 0., width, height, surface).corner_radii(px(6.)));
+                w.paint_quad(quad(0., 0., width, height, track_bg).corner_radii(px(6.)));
                 w.paint_quad(
                     quad(left, 0., right - left, height, blue.opacity(0.1)).corner_radii(px(4.)),
                 );

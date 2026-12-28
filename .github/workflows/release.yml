@@ -24,8 +24,6 @@ jobs:
             platform: windows-x86_64
           - runner: macos-15
             platform: macos-arm64
-          - runner: macos-15-intel
-            platform: macos-x86_64
           - runner: ubuntu-24.04
             platform: linux-x86_64
     defaults:
@@ -143,7 +141,6 @@ jobs:
             codex-report-gui-windows-x86_64.exe
             codex-report-gui-windows-x86_64.zip
             codex-report-gui-macos-arm64.zip
-            codex-report-gui-macos-x86_64.zip
             codex-report-gui-linux-x86_64.tar.gz
           )
           for file in "${files[@]}"; do

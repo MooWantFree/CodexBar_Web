@@ -34,10 +34,10 @@ git push origin refs/tags/v0.0.1
 | 平台 | 下载文件 |
 | --- | --- |
 | Windows x86-64 | 直接运行 `.exe`，或下载附带许可证的 `.zip` |
-| macOS Apple Silicon / Intel | 分别下载 `macos-arm64.zip` 或 `macos-x86_64.zip` 结尾的包，解压后打开 `.app` |
+| macOS Apple Silicon | 下载 `codex-report-gui-macos-arm64.zip`，解压后打开 `.app` |
 | Linux x86-64 | 解开 `.tar.gz`，在图形会话中运行 `codex-report-gui` |
 
-四个构建都通过离线扫描检查后，工作流才会创建 Release 并附上 `SHA256SUMS.txt`。Windows 程序未签名，macOS 应用仅做本机签名，未经过 Apple 公证。
+三个构建都通过离线扫描检查后，工作流才会创建 Release 并附上 `SHA256SUMS.txt`。Windows 程序未签名，macOS 应用使用临时签名，未经过 Apple 公证。
 
 ## 首次使用
 
