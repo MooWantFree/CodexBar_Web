@@ -2,6 +2,7 @@
 
 mod board;
 mod chrome;
+mod dates;
 mod desktop;
 mod grid;
 mod locale;

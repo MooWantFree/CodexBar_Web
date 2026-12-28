@@ -600,7 +600,7 @@ impl Board {
     }
     pub fn export_csv(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let period = &self.prefs.range;
-        let csv = Range::parse(&period.params(), self.tz.name()).and_then(|range| {
+        let csv = Range::parse(&self.prefs.report_params(), self.tz.name()).and_then(|range| {
             codex_report::csv::export(&range, period.grain(), self.get(Slot::Summary))
         });
         let (name, data) = match csv {

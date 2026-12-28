@@ -1,6 +1,6 @@
 //! A single-day snapshot shared by the tray flyout and the standalone Today window.
 use crate::{Board, desktop::Command, model::*, view::*};
-use chrono::{Timelike, Utc};
+use chrono::{NaiveDate, NaiveTime, Timelike, Utc};
 use gpui_kit::{
     component::{
         ActiveTheme, Icon, Sizable,
@@ -127,13 +127,20 @@ impl Board {
             )
     }
 }
-fn usage_by_hour(summary: &Value) -> [u64; 24] {
+fn usage_by_hour(summary: &Value, day: NaiveDate, cutoff: NaiveTime) -> Vec<u64> {
     // Summary keys carry the configured report timezone. DST may yield
     // two entries for the same local hour; keep both in the day's total.
-    let mut hours = [0_u64; 24];
+    // A 04:30 start has separate bars for 04:30–04:59 today and
+    // 04:00–04:29 tomorrow. The query already clips these two hours.
+    let split = cutoff.minute() != 0;
+    let mut hours = vec![0_u64; 24 + usize::from(split)];
     for item in rows(summary, "hourly") {
         if let Ok(t) = chrono::DateTime::parse_from_rfc3339(txt(&item["key"])) {
-            let bucket = &mut hours[t.hour() as usize];
+            let mut index = ((t.hour() + 24 - cutoff.hour()) % 24) as usize;
+            if split && index == 0 && t.date_naive() > day {
+                index = 24;
+            }
+            let bucket = &mut hours[index];
             *bucket = bucket.saturating_add(item["total_tokens"].as_u64().unwrap_or_default());
         }
     }
@@ -147,18 +154,22 @@ impl Board {
     }
 
     fn today_chart(&self, summary: &Value, cx: &App) -> Div {
-        let now = Utc::now().with_timezone(&self.tz).hour() as usize;
-        let bars = usage_by_hour(summary);
+        let now = Utc::now().with_timezone(&self.tz);
+        let cutoff = self.prefs.cutoff();
+        let bars = usage_by_hour(summary, self.today(), cutoff);
         let peak = bars.iter().max().copied().unwrap_or(0).max(1);
         let plot =
             row()
                 .gap(px(4.))
                 .h(px(55.))
                 .items_end()
-                .children(bars.into_iter().enumerate().map(|(hour, value)| {
+                .children(bars.into_iter().enumerate().map(|(i, value)| {
+                    let hour = (cutoff.hour() + i as u32) % 24;
+                    let start = if i == 0 { cutoff.minute() } else { 0 };
+                    let end = if i == 24 { cutoff.minute() - 1 } else { 59 };
                     let fill = if value == 0 {
                         tint(cx, 0xdfe6f1, 0x344255)
-                    } else if hour == now {
+                    } else if hour == now.hour() && (start..=end).contains(&now.minute()) {
                         accent(cx)
                     } else {
                         tint(cx, 0x76a5f3, 0x5184cc)
@@ -178,19 +189,31 @@ impl Board {
                         .hover(move |d| d.bg(hover))
                         .child(bar);
                     hint(
-                        ("today-hour", hour),
+                        ("today-hour", i),
                         column,
                         format!(
-                            "{hour:02}:00 – {hour:02}:59   ·   {} Token",
+                            "{hour:02}:{start:02} – {hour:02}:{end:02}   ·   {} Token",
                             count(&value.into())
                         ),
                     )
                 }));
-        col().gap_1().child(plot).child(
-            row().justify_between().children(
-                ["00", "06", "12", "18", "24"].map(|v| caption(v, cx).text_size(px(11.))),
-            ),
-        )
+        col()
+            .gap_1()
+            .child(plot)
+            .child(
+                row()
+                    .justify_between()
+                    .children([0, 6, 12, 18, 24].map(|offset| {
+                        let label = if cutoff.minute() != 0 && matches!(offset, 0 | 24) {
+                            cutoff.format("%H:%M").to_string()
+                        } else if offset == 24 && cutoff == NaiveTime::MIN {
+                            "24".to_owned()
+                        } else {
+                            format!("{:02}", (cutoff.hour() + offset) % 24)
+                        };
+                        caption(label, cx).text_size(px(11.))
+                    })),
+            )
     }
 
     fn today_usage(&self, cx: &App) -> Div {
@@ -366,15 +389,36 @@ mod tests {
     use serde_json::json;
     #[test]
     fn keeps_quiet_hours_and_combines_repeated_local_hours() {
-        let hours = usage_by_hour(&json!({"hourly":[
-            {"key":"2026-11-01T01:00:00-04:00","total_tokens":100},
-            {"key":"2026-11-01T01:00:00-05:00","total_tokens":50},
-            {"key":"2026-11-01T19:00:00-05:00","total_tokens":25}
-        ]}));
+        let day = "2026-11-01".parse().unwrap();
+        let hours = usage_by_hour(
+            &json!({"hourly":[
+                {"key":"2026-11-01T01:00:00-04:00","total_tokens":100},
+                {"key":"2026-11-01T01:00:00-05:00","total_tokens":50},
+                {"key":"2026-11-01T19:00:00-05:00","total_tokens":25}
+            ]}),
+            day,
+            Default::default(),
+        );
         assert_eq!(hours[1], 150);
         assert_eq!(hours[2], 0);
         assert_eq!(hours[19], 25);
         assert_eq!(hours.iter().sum::<u64>(), 175);
-        assert_eq!(usage_by_hour(&json!({})), [0; 24]);
+        assert_eq!(usage_by_hour(&json!({}), day, Default::default()), [0; 24]);
+    }
+
+    #[test]
+    fn starts_at_the_selected_hour_and_keeps_partial_hours_separate() {
+        let day = "2026-11-01".parse().unwrap();
+        let hours = usage_by_hour(
+            &json!({"hourly":[
+                {"key":"2026-11-01T04:00:00+08:00","total_tokens":60},
+                {"key":"2026-11-02T00:00:00+08:00","total_tokens":30},
+                {"key":"2026-11-02T04:00:00+08:00","total_tokens":15}
+            ]}),
+            day,
+            "04:30:00".parse().unwrap(),
+        );
+        assert_eq!(hours.len(), 25);
+        assert_eq!((hours[0], hours[20], hours[24]), (60, 30, 15));
     }
 }

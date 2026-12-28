@@ -10,9 +10,7 @@ use codex_report::{quota::QuotaRequest, report::Report};
 use gpui_kit::{
     component::{
         Theme, ThemeMode,
-        date_picker::DatePickerState,
         input::{InputEvent, InputState},
-        time_field::TimePrecision,
     },
     *,
 };
@@ -33,7 +31,7 @@ pub struct Board {
     pub tables: Tables,
     pub notice: String,
     pub error: String,
-    pub dates: [Entity<DatePickerState>; 2],
+    pub dates: crate::dates::DateEditor,
     pub custom: bool,
     pub search: Entity<InputState>,
     pub search_text: String,
@@ -74,25 +72,20 @@ impl Board {
     pub fn new(host: Desktop, quick: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut prefs = host.prefs.borrow().clone();
         let tz: Tz = host.service.config.timezone.parse().unwrap();
-        let today = Utc::now().with_timezone(&tz).date_naive();
+        let today =
+            codex_report::range::reporting_date(Utc::now().with_timezone(&tz), prefs.cutoff());
         if quick {
             prefs.range = Period::default();
             prefs.page = Page::Overview;
         }
         if let Some(days) = prefs.range.days {
             prefs.range.shortcut(days, today, None)
-        } else if prefs.range.validate(tz).is_err() {
+        } else if prefs.range.validate(tz, prefs.cutoff()).is_err() {
             prefs.range.shortcut(1, today, None)
         }
         let labels = Labels::new(&prefs.lang);
         labels.activate();
-        let dates = std::array::from_fn(|_| {
-            cx.new(|cx| {
-                DatePickerState::new(w, cx)
-                    .time_precision(TimePrecision::Minute)
-                    .date_format("%Y-%m-%d %H:%M")
-            })
-        });
+        let dates = crate::dates::DateEditor::new(prefs.cutoff(), tz, w, cx);
         let search = entry(String::new(), w, cx);
         cx.subscribe_in(&search, w, |view, s, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
@@ -177,7 +170,6 @@ impl Board {
             })
             .detach();
         }
-        view.setup_dates(w, cx);
         view.start(Slot::Config, Job::Config, w, cx);
         view.account(false, w, cx);
         if view.prefs.range.days != Some(0) || !view.prefs.page.usage() {
@@ -216,13 +208,13 @@ impl Board {
                         if change {
                             v.load(w, cx);
                         }
+                        if let Some(days) = v.prefs.range.days
+                            && !v.prefs.range.end.starts_with(&v.today().to_string())
+                        {
+                            v.shortcut(days, w, cx);
+                        }
                         if last.elapsed() >= Duration::from_secs(60) {
                             last = Instant::now();
-                            if v.prefs.range.days.is_some()
-                                && !v.prefs.range.end.starts_with(&v.today().to_string())
-                            {
-                                v.shortcut(v.prefs.range.days.unwrap(), w, cx);
-                            }
                             v.account(false, w, cx);
                         }
                     })
@@ -257,7 +249,7 @@ impl Board {
         self.results.get(s)
     }
     pub fn today(&self) -> NaiveDate {
-        Utc::now().with_timezone(&self.tz).date_naive()
+        codex_report::range::reporting_date(Utc::now().with_timezone(&self.tz), self.prefs.cutoff())
     }
     pub fn date(&self, v: &Value) -> String {
         stamp(v)
@@ -280,6 +272,11 @@ impl Board {
         let prefs = self.host.prefs.borrow().clone();
         self.labels = Labels::new(&prefs.lang);
         self.prefs.theme = prefs.theme;
+        if self.prefs.day_start != prefs.day_start {
+            self.prefs.day_start = prefs.day_start;
+            self.prefs.range.shortcut(1, self.today(), None);
+            self.results.invalidate(Slot::Summary);
+        }
         if self.get(Slot::Config)["codexHome"].as_str() != self.host.service.home().to_str() {
             self.results.invalidate(Slot::Account);
             self.clear_account();
@@ -289,42 +286,13 @@ impl Board {
         self.account(false, w, cx);
         self.load(w, cx);
     }
-    pub fn setup_dates(&self, w: &mut Window, cx: &mut App) {
-        for (s, field) in [&self.prefs.range.start, &self.prefs.range.end]
-            .into_iter()
-            .zip(&self.dates)
-        {
-            if let Ok(date) = jiff::civil::DateTime::strptime("%F %H:%M", s) {
-                field.update(cx, |input, cx| input.set_date_time(date, w, cx));
-            }
-        }
-    }
-    pub fn apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let [Some(start), Some(end)] = self.dates.each_ref().map(|x| {
-            x.read(cx)
-                .date_time()
-                .start()
-                .map(|d| d.strftime("%F %H:%M").to_string())
-        }) else {
-            self.error = self.t("invalidRange");
-            return;
-        };
-        let period = Period {
-            days: None,
-            start,
-            end,
-            exact: None,
-            ..self.prefs.range.clone()
-        };
-        if let Err(e) = period.validate(self.tz) {
-            self.error = self.labels.backend(&e.to_string());
-            return;
-        }
-        self.prefs.range = period;
-        self.change_range(w, cx);
+    fn minimum_day(&self) -> Option<NaiveDate> {
+        stamp(&self.get(Slot::Config)["firstUsage"]).map(|first| {
+            codex_report::range::reporting_date(first.with_timezone(&self.tz), self.prefs.cutoff())
+        })
     }
     pub fn shortcut(&mut self, days: u64, w: &mut Window, cx: &mut Context<Self>) {
-        let min = txt(&self.get(Slot::Config)["minimumDate"]).parse().ok();
+        let min = self.minimum_day();
         self.prefs.range.shortcut(days, self.today(), min);
         self.change_range(w, cx)
     }
@@ -334,7 +302,6 @@ impl Board {
         self.cycle = None;
         self.custom = false;
         self.error.clear();
-        self.setup_dates(w, cx);
         for id in [
             Slot::Projects,
             Slot::Sessions,
@@ -377,7 +344,7 @@ impl Board {
         }
     }
     pub fn load(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let q = self.prefs.range.params();
+        let q = self.prefs.report_params();
         match self.prefs.page {
             Page::Overview | Page::Ledger => {
                 self.start(Slot::Summary, Job::Report(Report::Summary, q), w, cx)
@@ -422,7 +389,7 @@ impl Board {
         }
     }
     pub fn load_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let mut q = self.prefs.range.params();
+        let mut q = self.prefs.report_params();
         match self.prefs.page {
             Page::Projects => {
                 if let Some(k) = &self.project {
@@ -485,7 +452,7 @@ impl Board {
                 }
                 self.results.store(slot, data);
                 if self.prefs.range.days == Some(0) {
-                    let min = txt(&self.get(slot)["minimumDate"]).parse().ok();
+                    let min = self.minimum_day();
                     let mut range = self.prefs.range.clone();
                     range.shortcut(0, self.today(), min);
                     if range != self.prefs.range {

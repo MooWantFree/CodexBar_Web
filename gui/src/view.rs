@@ -3,7 +3,6 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        date_picker::DatePicker,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder,
@@ -253,25 +252,7 @@ impl Board {
                 move |v, w, cx| v.shortcut(days, w, cx),
             ));
         }
-        let text = if range.days.is_none() {
-            self.t(if range.exact.is_some() {
-                "exact"
-            } else {
-                "custom"
-            })
-        } else {
-            self.t("custom")
-        };
-        quick = quick.child(btn(
-            "date",
-            format!("{text} ▾"),
-            self.custom || range.days.is_none(),
-            cx,
-            |v, w, cx| {
-                v.custom = !v.custom;
-                v.setup_dates(w, cx);
-            },
-        ));
+        quick = quick.child(self.range_picker(cx));
         let modes = row()
             .gap_1()
             .child(self.price_toggle(cx))
@@ -284,7 +265,7 @@ impl Board {
                     v.save();
                 })
             }));
-        let mut bar = col().gap_2().flex_shrink_0().child(
+        let bar = col().gap_2().flex_shrink_0().child(
             row()
                 .w_full()
                 .justify_between()
@@ -293,32 +274,7 @@ impl Board {
                 .child(quick)
                 .child(modes),
         );
-        if self.custom {
-            let mut fields = row().gap_2().flex_wrap();
-            for (i, date) in self.dates.iter().enumerate() {
-                fields = fields
-                    .child(note(
-                        self.t(if i == 0 { "startTime" } else { "endTime" }),
-                        cx,
-                    ))
-                    .child(div().w(px(206.)).child(DatePicker::new(date).small()));
-            }
-            bar = bar.child(
-                fields.child(btn("apply", self.t("apply"), true, cx, |v, w, cx| {
-                    v.apply(w, cx)
-                })),
-            );
-        }
-        let desc = if let Some([a, b]) = &range.exact {
-            format!(
-                "{}  →  {}   ·   {}",
-                self.date(&a.clone().into()),
-                self.date(&b.clone().into()),
-                self.t("exactRangeHint")
-            )
-        } else {
-            format!("{}  →  {}", range.start, range.end)
-        };
+        let desc = self.range_description();
         let mut meta = row()
             .gap_3()
             .flex_wrap()

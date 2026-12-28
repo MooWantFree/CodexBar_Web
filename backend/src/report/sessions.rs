@@ -405,7 +405,7 @@ pub(super) fn detail(
     events.retain(|e| included.contains(e.session.as_str()));
     let mut summary = Summary::default();
     for event in &events {
-        summary.add(event, tz);
+        summary.add(event, tz, range);
     }
     let mut out = summary.public(cat);
     out["scope"] = json!(scope);

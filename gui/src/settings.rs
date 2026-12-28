@@ -405,7 +405,12 @@ impl Board {
         out.child(
             scroller("settings")
                 .child(local)
-                .child(panel(cx).child(languages).child(themes))
+                .child(
+                    panel(cx)
+                        .child(languages)
+                        .child(themes)
+                        .child(self.day_settings(cx)),
+                )
                 .child(desktop),
         )
     }

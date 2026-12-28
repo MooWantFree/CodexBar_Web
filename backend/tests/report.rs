@@ -339,6 +339,70 @@ fn ancestry_and_project_filters_include_missing_parents_and_cycles() -> Result<(
 }
 
 #[test]
+fn reporting_days_split_cached_hours_without_changing_event_times() -> Result<()> {
+    let (_tmp, mut c) = setup()?;
+    let stamps = [
+        "2025-10-01T04:29:59+00:00",
+        "2025-10-01T04:30:00+00:00",
+        "2025-10-02T00:10:00+00:00",
+        "2025-10-02T04:29:59+00:00",
+        "2025-10-02T04:30:00+00:00",
+        "2025-10-03T04:29:59+00:00",
+        "2025-10-03T04:30:00+00:00",
+    ];
+    for stamp in stamps {
+        add(&c, stamp, "s", stamp, "gpt-5.4", "standard")?;
+    }
+    // Populate the normal cache before changing the cutoff.
+    let original = get(&mut c, "/api/summary", &[])?;
+    let params = [
+        ("day_start", "04:30"),
+        ("whole_days", "true"),
+        ("start", "2025-10-01"),
+        ("end", "2025-10-02"),
+    ];
+    let summary = get(&mut c, "/api/summary", &params)?;
+    assert_eq!(summary["total"]["calls"], 5);
+    assert_eq!(summary["total"]["estimated_work_seconds"], 12.5);
+    assert_eq!(summary["daily"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["daily"][0]["key"], "2025-10-01");
+    assert_eq!(summary["daily"][0]["calls"], 3);
+    assert_eq!(summary["daily"][1]["key"], "2025-10-02");
+    assert_eq!(summary["daily"][1]["calls"], 2);
+    assert_eq!(summary["hourly"][2]["key"], "2025-10-02T04:00:00+00:00");
+    assert_eq!(summary["hourly"][2]["calls"], 2);
+    for (route, extra) in [
+        ("/api/projects/daily", ("project", "project")),
+        ("/api/sessions/detail", ("session", "s")),
+    ] {
+        let mut query = params.to_vec();
+        query.push(extra);
+        let raw = get(&mut c, route, &query)?;
+        for k in ["total", "daily", "hourly"] {
+            assert_eq!(raw[k], summary[k], "{route} {k}");
+        }
+    }
+    let minute = get(
+        &mut c,
+        "/api/summary",
+        &[
+            ("day_start", "04:30"),
+            ("start", "2025-10-02"),
+            ("start_time", "04:29"),
+            ("end", "2025-10-02"),
+            ("end_time", "04:29"),
+        ],
+    )?;
+    assert_eq!(minute["total"]["calls"], 1);
+    assert_eq!(minute["daily"][0]["key"], "2025-10-01");
+    let unchanged = get(&mut c, "/api/summary", &[])?;
+    assert_eq!(unchanged["daily"], original["daily"]);
+    assert_eq!(unchanged["total"]["calls"], 7);
+    assert!(get(&mut c, "/api/summary", &[("day_start", "24:00")]).is_err());
+    Ok(())
+}
+
+#[test]
 fn cached_hours_only_serve_full_intervals_and_recompute_on_exclusion() -> Result<()> {
     let (_tmp, mut c) = setup()?;
     for i in 0..24 {

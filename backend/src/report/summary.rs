@@ -4,9 +4,9 @@ use super::{
     events::{project_name, visit, Bucket, Event, Filter},
     store::{self, Catalog},
 };
-use crate::range::Range;
+use crate::range::{reporting_date, Range};
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use indexmap::IndexMap;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -75,8 +75,15 @@ impl Summary {
             .or_default()
             .add(model, b);
     }
-    pub fn add(&mut self, e: &Event, tz: Tz) {
-        self.merge(&e.day, &local_hour(e, tz), &e.model, &e.charges);
+    pub fn add(&mut self, e: &Event, tz: Tz, range: &Range) {
+        let shifted;
+        let day = if range.day_start == NaiveTime::MIN {
+            &e.day
+        } else {
+            shifted = reporting_date(e.instant.with_timezone(&tz), range.day_start).to_string();
+            &shifted
+        };
+        self.merge(day, &local_hour(e, tz), &e.model, &e.charges);
     }
     pub fn public(&self, cat: &Catalog) -> Value {
         let daily = self
@@ -156,7 +163,7 @@ pub(super) fn project_daily(
             ..Filter::range(range)
         },
         |e| {
-            summary.add(&e, tz);
+            summary.add(&e, tz, range);
             Ok(())
         },
     )?;
@@ -232,7 +239,12 @@ impl Hour {
     }
 }
 
-fn merge_cached(out: &mut Summary, payload: &str, range: &Range) -> Result<()> {
+fn merge_cached(
+    out: &mut Summary,
+    payload: &str,
+    range: &Range,
+    shifted: Option<&str>,
+) -> Result<()> {
     let (rows, times): (Vec<SavedRow>, Timings) = serde_json::from_str(payload)?;
     let keep = |day: &str| {
         range.start.as_deref().is_none_or(|s| day >= s)
@@ -240,7 +252,7 @@ fn merge_cached(out: &mut Summary, payload: &str, range: &Range) -> Result<()> {
     };
     for (day, hour, model, values) in &rows {
         if keep(day) {
-            out.merge(day, hour, model, values);
+            out.merge(shifted.unwrap_or(day), hour, model, values);
         }
     }
     // Only timing values are stored separately. Replay in source order.
@@ -249,7 +261,7 @@ fn merge_cached(out: &mut Summary, payload: &str, range: &Range) -> Result<()> {
         if keep(day) {
             for g in [
                 &mut out.total,
-                out.daily.get_mut(day).unwrap(),
+                out.daily.get_mut(shifted.unwrap_or(day)).unwrap(),
                 out.hourly.get_mut(hour).unwrap(),
             ] {
                 g.total.estimated_work_seconds += t;
@@ -399,7 +411,7 @@ pub(super) fn summary(c: &Connection, cat: &Catalog, range: &Range, tz: Tz) -> R
                 ..Filter::range(range)
             },
             |e| {
-                out.add(&e, tz);
+                out.add(&e, tz, range);
                 Ok(())
             },
         )
@@ -422,10 +434,27 @@ pub(super) fn summary(c: &Connection, cat: &Catalog, range: &Range, tz: Tz) -> R
     let mut rows = hours(c, &range.price_mode, &key, &lower, upper)?;
     populate(c, cat, &range.price_mode, &key, tz, &mut rows)?;
     for row in rows {
+        // Keep the shared UTC-hour cache independent of desktop preferences.
+        // Only an hour straddling a local boundary needs individual calls.
+        let shifted = if range.day_start == NaiveTime::MIN {
+            None
+        } else {
+            let instant =
+                NaiveDateTime::parse_from_str(&format!("{}:00:00", row.hour), "%Y-%m-%dT%H:%M:%S")?
+                    .and_utc();
+            let day = reporting_date(instant.with_timezone(&tz), range.day_start);
+            let last = instant + Duration::hours(1) - Duration::seconds(1);
+            if day != reporting_date(last.with_timezone(&tz), range.day_start) {
+                read(&mut result, Some(&row.hour), Some(&next(&row.hour)?))?;
+                continue;
+            }
+            Some(day.to_string())
+        };
         merge_cached(
             &mut result,
             row.payload.as_deref().context("Missing cached hour")?,
             range,
+            shifted.as_deref(),
         )?;
     }
     let tail = format!("{upper}:00:00+00:00");

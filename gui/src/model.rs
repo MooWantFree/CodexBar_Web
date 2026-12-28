@@ -1,10 +1,10 @@
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use codex_report::{
     db,
     quota::{self, QuotaRequest},
-    range::Range,
+    range::{Range, reporting_date},
     report::{self, Report},
     service::State,
 };
@@ -62,6 +62,7 @@ impl Page {
 pub struct Preferences {
     pub lang: String,
     pub theme: String,
+    pub day_start: String,
     pub page: Page,
     pub bounds: Option<[f32; 4]>,
     pub range: Period,
@@ -70,12 +71,23 @@ pub struct Preferences {
     pub hidden: HashMap<String, HashSet<String>>,
     pub credit: bool,
 }
+impl Preferences {
+    pub fn cutoff(&self) -> NaiveTime {
+        NaiveTime::parse_from_str(&self.day_start, "%H:%M").unwrap_or_default()
+    }
+    pub fn report_params(&self) -> Params {
+        self.range.params(self.cutoff())
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Period {
     /// Rolling shortcut in days, zero for all history. None means custom.
     pub days: Option<u64>,
+    /// Custom calendar dates follow the reporting boundary unless the user
+    /// has chosen explicit local clock times.
+    pub whole_days: bool,
     pub start: String,
     pub end: String,
     pub exact: Option<[String; 2]>,
@@ -86,6 +98,7 @@ impl Default for Period {
     fn default() -> Self {
         Self {
             days: Some(1),
+            whole_days: false,
             start: String::new(),
             end: String::new(),
             exact: None,
@@ -101,6 +114,9 @@ impl Period {
     pub fn price(&self) -> &'static str {
         if self.current { "current" } else { "snapshot" }
     }
+    pub fn is_whole(&self) -> bool {
+        self.days.is_some() || self.whole_days
+    }
     pub fn shortcut(&mut self, days: u64, today: NaiveDate, min: Option<NaiveDate>) {
         let start = if days == 0 {
             min.unwrap_or(today).min(today)
@@ -108,6 +124,7 @@ impl Period {
             today.checked_sub_days(Days::new(days - 1)).unwrap_or(today)
         };
         self.days = Some(days);
+        self.whole_days = false;
         self.start = format!("{start} 00:00");
         self.end = format!("{today} 23:59");
         self.exact = None;
@@ -115,11 +132,12 @@ impl Period {
     pub fn between(&mut self, a: DateTime<Utc>, b: DateTime<Utc>, zone: Tz) {
         let (a, b) = (a.min(b), a.max(b));
         self.days = None;
+        self.whole_days = false;
         self.start = a.with_timezone(&zone).format("%F %H:%M").to_string();
         self.end = b.with_timezone(&zone).format("%F %H:%M").to_string();
         self.exact = Some([a.to_rfc3339(), b.to_rfc3339()]);
     }
-    pub fn params(&self) -> Params {
+    pub fn params(&self, cutoff: NaiveTime) -> Params {
         let mut q = Params::from([("price_mode".into(), self.price().into())]);
         for (key, v) in [("start", &self.start), ("end", &self.end)] {
             if let Some((date, time)) = v.trim().split_once(' ') {
@@ -131,17 +149,31 @@ impl Period {
             q.insert("start_at".into(), a.clone());
             q.insert("end_at".into(), b.clone());
         }
+        if cutoff != NaiveTime::MIN {
+            q.insert("day_start".into(), cutoff.format("%H:%M").to_string());
+            if self.is_whole() && self.exact.is_none() {
+                q.remove("start_time");
+                q.remove("end_time");
+                q.insert("whole_days".into(), "true".into());
+            }
+        }
         q
     }
-    pub fn validate(&self, zone: Tz) -> Result<()> {
-        let q = self.params();
+    pub fn validate(&self, zone: Tz, cutoff: NaiveTime) -> Result<()> {
+        let q = self.params(cutoff);
         ensure!(
             q.contains_key("start") && q.contains_key("end"),
             "YYYY-MM-DD HH:MM"
         );
         Range::parse(&q, zone.name())?;
+        let now = Utc::now().with_timezone(&zone);
         ensure!(
-            q["end"].parse::<NaiveDate>()? <= Utc::now().with_timezone(&zone).date_naive(),
+            q["end"].parse::<NaiveDate>()?
+                <= if self.is_whole() {
+                    reporting_date(now, cutoff)
+                } else {
+                    now.date_naive()
+                },
             "futureDatesAreUnavailable"
         );
         Ok(())
@@ -186,6 +218,12 @@ impl Job {
         match self {
             Self::Config => {
                 let mut cfg = s.ui_config(&c)?;
+                // The earliest call can belong to the preceding reporting day.
+                cfg["firstUsage"] = json!(c.query_row(
+                    "SELECT MIN(timestamp_utc) FROM reportable_usage_events",
+                    [],
+                    |row| row.get::<_, Option<String>>(0)
+                )?);
                 cfg["proxy_url"] = json!(db::metadata(&c, "settings.proxy_url")?);
                 cfg["exists"] = s.home().is_dir().into();
                 Ok(cfg)
