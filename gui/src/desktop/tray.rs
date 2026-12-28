@@ -24,23 +24,7 @@ const ACTIONS: [(&str, &str, Command); 4] = [
 ];
 
 fn icon() -> Result<Icon> {
-    let mut rgba = Vec::new();
-    for y in 0i32..64 {
-        for x in 0i32..64 {
-            let outside = (x - x.clamp(15, 48)).pow(2) + (y - y.clamp(15, 48)).pow(2) > 225;
-            let bar = [(12, 34), (27, 17), (42, 25)]
-                .iter()
-                .any(|&(left, top)| (left..left + 10).contains(&x) && (top..48).contains(&y));
-            rgba.extend(if outside {
-                [0, 0, 0, 0]
-            } else if bar {
-                [255, 255, 255, 255]
-            } else {
-                [39, 102, 218, 255]
-            });
-        }
-    }
-    Ok(Icon::from_rgba(rgba, 64, 64)?)
+    Ok(Icon::from_rgba(crate::app_icon::rgba(64), 64, 64)?)
 }
 
 fn menu_icon(

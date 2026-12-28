@@ -14,6 +14,8 @@ cargo build --release --locked
 
 Windows 运行 `./target/release/codex-report-gui.exe`。macOS 和 Linux 运行 `./target/release/codex-report-gui`。也可以在仓库根目录使用 `cargo +1.101.0 build --locked --release --manifest-path gui/Cargo.toml`。
 
+Windows 构建会把 16 到 256 像素的多尺寸图标嵌入可执行文件。任务栏、窗口切换器和托盘共用蓝色柱状图标，无需额外分发图标文件。
+
 ## 首次使用
 
 退出使用同一数据目录的旧版程序，再启动桌面版。启动时会复用后端的数据库检查与迁移备份流程。重复启动会唤起已有窗口。旧 Web 服务占用数据目录时，桌面端会提示先退出服务，避免两个进程同时管理同一统计库。

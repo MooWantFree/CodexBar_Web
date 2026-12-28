@@ -29,6 +29,10 @@ windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_UI_HiDpi"
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 
+[build-dependencies]
+embed-resource = "3"
+ico = "0.5"
+
 [dev-dependencies]
 tempfile = "3"
 
