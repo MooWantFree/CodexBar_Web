@@ -22,8 +22,6 @@ jobs:
         include:
           - runner: windows-2025
             platform: windows-x86_64
-          - runner: macos-15
-            platform: macos-arm64
           - runner: ubuntu-24.04
             platform: linux-x86_64
     defaults:
@@ -78,28 +76,6 @@ jobs:
           Copy-Item -LiteralPath target/release/codex-report-gui.exe -Destination "dist/$env:PACKAGE.exe"
           Compress-Archive -Path target/release/codex-report-gui.exe, licenses/* -DestinationPath "dist/$env:PACKAGE.zip"
 
-      - name: Package macOS app
-        if: runner.os == 'macOS'
-        run: |
-          app="Codex Token Report.app"
-          mkdir -p "$app/Contents/MacOS"
-          cp target/release/codex-report-gui "$app/Contents/MacOS/"
-          cp -R licenses "$app/Contents/Resources"
-          version=$(./target/release/codex-report-gui --version | awk '{print $NF}')
-          info="$app/Contents/Info.plist"
-          plutil -create xml1 "$info"
-          plutil -insert CFBundleExecutable -string codex-report-gui "$info"
-          plutil -insert CFBundleName -string "Codex Token Report" "$info"
-          plutil -insert CFBundleIdentifier -string io.github.moowantfree.codex-report-gui "$info"
-          plutil -insert CFBundlePackageType -string APPL "$info"
-          plutil -insert CFBundleShortVersionString -string "$version" "$info"
-          plutil -insert CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$info"
-          plutil -insert NSHighResolutionCapable -bool YES "$info"
-          plutil -lint "$info"
-          codesign --force --sign - "$app"
-          codesign --verify --strict "$app"
-          ditto -c -k --keepParent "$app" "dist/$PACKAGE.zip"
-
       - name: Package Linux executable
         if: runner.os == 'Linux'
         run: |
@@ -140,7 +116,6 @@ jobs:
           files=(
             codex-report-gui-windows-x86_64.exe
             codex-report-gui-windows-x86_64.zip
-            codex-report-gui-macos-arm64.zip
             codex-report-gui-linux-x86_64.tar.gz
           )
           for file in "${files[@]}"; do
