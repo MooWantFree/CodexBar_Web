@@ -42,8 +42,7 @@ pub struct Board {
     pub request_page: usize,
     pub request_sort: (String, bool),
     pub selected_reset: Option<DateTime<Utc>>,
-    pub through: Vec<String>,
-    pub series: usize,
+    pub timeline: crate::plot::Timeline,
     pub history_page: usize,
     pub cycle: Option<i64>,
     pub show_weights: bool,
@@ -125,8 +124,7 @@ impl Board {
             request_page: 0,
             request_sort: ("api_usd_known".into(), true),
             selected_reset: None,
-            through: vec![],
-            series: usize::MAX,
+            timeline: Default::default(),
             history_page: 0,
             cycle: None,
             show_weights: false,
@@ -150,6 +148,12 @@ impl Board {
         })
         .detach();
         if !quick {
+            cx.observe_window_activation(w, |v, w, cx| {
+                if !w.is_window_active() && v.timeline.finish() {
+                    cx.notify();
+                }
+            })
+            .detach();
             cx.observe_window_bounds(w, |v, w, cx| {
                 if let WindowBounds::Windowed(b) = w.window_bounds() {
                     let [x, y, width, height] =
@@ -319,6 +323,8 @@ impl Board {
         self.load(w, cx)
     }
     pub fn go(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        self.timeline.finish();
+        self.hover = None;
         self.prefs.page = page;
         self.error.clear();
         self.notice.clear();
@@ -362,10 +368,7 @@ impl Board {
         }
         let mut q = Params::new();
         if self.prefs.page == Page::Resets {
-            if let Some(t) = self.through.last() {
-                q.insert("through".into(), t.clone());
-            }
-            self.start(Slot::Usage, Job::Quota(QuotaRequest::Usage, q), w, cx);
+            self.load_timeline(w, cx);
         } else if self.prefs.page == Page::Value {
             q.insert("price_mode".into(), self.prefs.range.price().into());
             q.insert("include_credits".into(), self.prefs.credit.to_string());
@@ -389,6 +392,44 @@ impl Board {
             self.start(Slot::History, Job::Quota(QuotaRequest::History, q), w, cx);
         }
     }
+    fn load_timeline(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let account = self.get(Slot::Account);
+        let Some(scope) = account["reset_history_scope"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let after = self.timeline.latest();
+        let last = stamp(&account["fetched_at"]).or_else(|| stamp(&account["history_fetched_at"]));
+        if let (Some(after), Some(last)) = (after, last)
+            && after >= last.timestamp_micros() as f64 / 1_000_000.
+        {
+            return;
+        }
+        let ticket = self.results.start(Slot::Usage);
+        let service = self.host.service.clone();
+        let work = self.host.runtime.spawn_blocking(move || {
+            codex_report::quota::usage_timeline(
+                &service.quota,
+                &service.connection()?,
+                &scope,
+                after,
+            )
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = work.await.map_err(anyhow::Error::from).and_then(|res| res);
+            let _ = weak.update(cx, |view, cx| {
+                if !view.results.accept(Slot::Usage, ticket) {
+                    return;
+                }
+                match result {
+                    Ok(updates) => view.timeline.append(updates),
+                    Err(e) => view.error = view.labels.backend(&e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn load_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut q = self.prefs.report_params();
         match self.prefs.page {
@@ -598,6 +639,11 @@ impl Board {
         if self.get(Slot::Account)["reset_history_scope"] != data["reset_history_scope"] {
             self.clear_account();
         }
+        if self.get(Slot::Account)["reset_records"] != data["reset_records"]
+            || self.timeline.reset_times.is_empty()
+        {
+            self.timeline.index_resets(rows(&data, "reset_records"));
+        }
         self.tables.report_changed(
             Slot::Account,
             self.get(Slot::Account),
@@ -612,11 +658,10 @@ impl Board {
             self.results.invalidate(id);
         }
         self.selected_reset = None;
-        self.through.clear();
+        self.timeline = Default::default();
         self.hover = None;
         self.cycle = None;
         self.history_page = 0;
-        self.series = usize::MAX;
         self.show_cards = false;
         self.tables.clear("history");
         self.tables.clear("readings");

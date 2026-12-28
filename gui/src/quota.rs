@@ -273,105 +273,7 @@ impl Board {
     }
     pub fn resets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let q = self.get(Slot::Account);
-        let history = self.get(Slot::Usage);
-        let windows = rows(history, "windows");
-        let visible: Vec<_> = windows
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| rows(s, "intervals").iter().any(|v| !v.is_null()))
-            .collect();
-        let series = visible
-            .iter()
-            .find(|(i, _)| *i == self.series)
-            .or_else(|| {
-                visible
-                    .iter()
-                    .find(|(_, s)| s["limit_id"] == "codex" && num(&s["window_minutes"]) == 10080.)
-            })
-            .or_else(|| visible.first());
-        let busy = self.results.pending(Slot::Usage);
-        let prev = series
-            .map(|(_, s)| &s["previous_at"])
-            .unwrap_or(&history["previous_at"])
-            .as_str()
-            .map(str::to_owned);
-        let mut head = row().gap_2().flex_wrap();
-        for &(index, item) in &visible {
-            head = head.child(btn(
-                format!("window-{index}"),
-                self.labels.window_name(item),
-                series.is_some_and(|(i, _)| *i == index),
-                cx,
-                move |v, _, _| {
-                    v.series = index;
-                    v.hover = None;
-                },
-            ))
-        }
-        let no_prev = prev.is_none();
-        head = head
-            .child(div().flex_1())
-            .child(
-                btn("older", self.t("olderUsage"), false, cx, move |v, w, cx| {
-                    if let Some(t) = &prev {
-                        v.through.push(t.clone());
-                        v.hover = None;
-                        v.load_quota(w, cx)
-                    }
-                })
-                .disabled(no_prev || busy),
-            )
-            .child(
-                btn("newer", self.t("newerUsage"), false, cx, |v, w, cx| {
-                    v.through.pop();
-                    v.hover = None;
-                    v.load_quota(w, cx)
-                })
-                .disabled(self.through.is_empty() || busy),
-            )
-            .child(
-                btn("latest", self.t("latestUsage"), false, cx, |v, w, cx| {
-                    v.through.clear();
-                    v.hover = None;
-                    v.load_quota(w, cx)
-                })
-                .disabled(self.through.is_empty() || busy),
-            );
-        let mut usage = panel(cx).child(head);
-        if let Some((_, s)) = series {
-            usage = usage.child(self.plot(s, false, cx));
-            for change in rows(s, "increases") {
-                usage = usage.child(note(
-                    self.labels.fill(
-                        "sameCycleIncrease",
-                        &[
-                            ("time", self.date(&change["fetched_at"])),
-                            ("before", percent(&change["before"])),
-                            ("after", percent(&change["after"])),
-                        ],
-                    ),
-                    cx,
-                ));
-            }
-        } else {
-            usage = usage.child(note(
-                self.t(if busy {
-                    "loading"
-                } else {
-                    "noPercentageReadingsAreAvailable"
-                }),
-                cx,
-            ));
-        }
-        let mut resets = BTreeMap::<DateTime<Utc>, (BTreeSet<String>, bool, bool)>::new();
-        for r in rows(q, "reset_records") {
-            if let Some(time) = stamp(&r["reset_at"]) {
-                let item = resets.entry(time).or_default();
-                item.0.insert(self.labels.window_name(r));
-                item.1 |= r["time_estimated"] == true || r["confidence"] == "estimated";
-                item.2 |= r["method"] == "early";
-            }
-        }
+        let usage = self.reset_chart(cx);
         let message = if let Some(t) = self.selected_reset {
             self.labels.fill(
                 "selectedChooseAnotherTime",
@@ -426,7 +328,7 @@ impl Board {
                         .disabled(self.selected_reset.is_none()),
                     ),
             );
-        if resets.is_empty() {
+        if self.timeline.reset_times.is_empty() {
             list = list.child(note(self.t("noResetRecords"), cx));
         } else {
             let spec = [
@@ -440,6 +342,16 @@ impl Board {
                 self.t("resetHistory"),
                 &spec,
                 || {
+                    let mut resets =
+                        BTreeMap::<DateTime<Utc>, (BTreeSet<String>, bool, bool)>::new();
+                    let records = rows(q, "reset_records");
+                    for &(time, i) in &self.timeline.reset_times {
+                        let r = &records[i];
+                        let item = resets.entry(time).or_default();
+                        item.0.insert(self.labels.window_name(r));
+                        item.1 |= r["time_estimated"] == true || r["confidence"] == "estimated";
+                        item.2 |= r["method"] == "early";
+                    }
                     resets
                         .into_iter()
                         .rev()
@@ -775,7 +687,7 @@ impl Board {
                 if credit && self.show_weights {
                     detail = detail.child(self.weights(cycle, data, cx));
                 }
-                detail = detail.child(self.plot(data, true, cx));
+                detail = detail.child(self.cycle_plot(data, cx));
             }
             body = body.child(detail.child(self.history_grid(true, w, cx)));
         } else {

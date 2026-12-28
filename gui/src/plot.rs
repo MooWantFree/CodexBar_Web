@@ -1,9 +1,17 @@
-//! The history grid uses fixed time bins. Cycle details use actual reading times.
+//! The main chart and the overview use the same local quota history.
+mod navigator;
+mod timeline;
 use crate::{Board, model::*, view::*};
 use chrono::{DateTime, Utc};
-use gpui_kit::{component::ActiveTheme, *};
+use gpui_kit::{
+    component::{ActiveTheme, Disableable},
+    prelude::FluentBuilder,
+    *,
+};
 use serde_json::Value;
 use std::{cell::Cell, rc::Rc};
+pub(crate) use timeline::Timeline;
+use timeline::{BINS, DAY, DragKind, HOUR, Navigation, bins};
 
 #[derive(Clone)]
 struct Sample {
@@ -18,22 +26,20 @@ fn nearest(series: &[Sample], x: f32) -> usize {
     }
     index
 }
+
+fn datetime(t: f64) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros((t * 1_000_000.).round() as i64).unwrap_or_default()
+}
+
 impl Board {
-    pub fn plot(&self, data: &Value, cycle: bool, cx: &mut Context<Self>) -> Div {
-        let values = rows(data, if cycle { "observations" } else { "intervals" });
-        let key = if cycle {
-            "used_percent"
-        } else {
-            "remaining_percent"
-        };
-        let mut points: Vec<_> = values
+    pub fn cycle_plot(&self, data: &Value, cx: &mut Context<Self>) -> Div {
+        let mut points: Vec<_> = rows(data, "observations")
             .iter()
-            .enumerate()
-            .filter_map(|(i, row)| {
+            .filter_map(|row| {
                 Some(Sample {
                     at: stamp(&row["fetched_at"])?,
-                    x: (i as f32 + 0.5) / values.len() as f32,
-                    y: row[key].as_f64()?.clamp(0., 100.) as f32 / 100.,
+                    x: 0.,
+                    y: row["used_percent"].as_f64()?.clamp(0., 100.) as f32 / 100.,
                 })
             })
             .collect();
@@ -44,36 +50,145 @@ impl Board {
         let start = stamp(&data["start_at"]).unwrap_or(points[0].at);
         let end = stamp(&data["end_at"]).unwrap_or(points.last().unwrap().at);
         let duration = (end - start).num_milliseconds().max(1) as f32;
-        let fraction =
-            |t: DateTime<Utc>| ((t - start).num_milliseconds() as f32 / duration).clamp(0., 1.);
-        if cycle {
-            for p in &mut points {
-                p.x = fraction(p.at);
-            }
+        for p in &mut points {
+            p.x = ((p.at - start).num_milliseconds() as f32 / duration).clamp(0., 1.);
         }
+        let current = &points[self.hover.unwrap_or(points.len() - 1).min(points.len() - 1)];
+        let label = format!(
+            "{}    {:.1}%    {}",
+            self.t("usedQuota"),
+            current.y * 100.,
+            current
+                .at
+                .with_timezone(&self.tz)
+                .format("%Y-%m-%d %H:%M:%S")
+        );
+        col()
+            .gap_2()
+            .child(title(label))
+            .child(self.chart_area(points, vec![], true, cx))
+            .child(self.time_axis(start, end, cx))
+    }
+
+    fn navigate_chart(&mut self, action: Navigation) {
+        self.timeline.finish();
+        self.hover = None;
+        if let Some(s) = self.timeline.series.get_mut(self.timeline.selected) {
+            s.navigate(action);
+        }
+    }
+
+    pub fn reset_chart(&self, cx: &mut Context<Self>) -> Div {
+        let Some(series) = self.timeline.series.get(self.timeline.selected) else {
+            return panel(cx).child(note(
+                self.t(if self.results.pending(Slot::Usage) {
+                    "loading"
+                } else {
+                    "noPercentageReadingsAreAvailable"
+                }),
+                cx,
+            ));
+        };
+        let domain = series.domain();
+        let view = series.view();
+        let mut header = row().gap_2().flex_wrap();
+        for (i, item) in self.timeline.series.iter().enumerate() {
+            header = header.child(btn(
+                format!("window-{i}"),
+                self.labels.window_name(&item.data.window),
+                i == self.timeline.selected,
+                cx,
+                move |v, _, _| {
+                    v.timeline.finish();
+                    v.timeline.selected = i;
+                    v.hover = None;
+                },
+            ));
+        }
+        header = header.child(div().flex_1()).child(
+            btn("latest", self.t("latestUsage"), false, cx, |v, _, _| {
+                v.navigate_chart(Navigation::Latest);
+            })
+            .disabled(view.end >= domain.end),
+        );
+
+        let samples = bins(&series.data.readings, view, BINS);
+        let points: Vec<_> = samples
+            .iter()
+            .map(|(i, p)| Sample {
+                at: datetime(p.at),
+                x: (*i as f32 + 0.5) / BINS as f32,
+                y: p.remaining as f32 / 100.,
+            })
+            .collect();
+        let mut status = row().gap_2().flex_wrap();
+        if let Some(current) = points.get(
+            self.hover
+                .unwrap_or(usize::MAX)
+                .min(points.len().saturating_sub(1)),
+        ) {
+            status = status
+                .child(note(self.t("quotaLeft"), cx))
+                .child(title(format!("{:.1}%", current.y * 100.)).text_color(accent(cx)))
+                .child(note(
+                    current
+                        .at
+                        .with_timezone(&self.tz)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                    cx,
+                ));
+        } else {
+            status = status.child(note(self.t("timeRangeEmpty"), cx));
+        }
+        let mut presets = row().gap_1();
+        for (key, width) in [
+            ("chart5h", 5. * HOUR),
+            ("chart24h", DAY),
+            ("chart7d", 7. * DAY),
+            ("chart28d", 28. * DAY),
+            ("allTime", f64::INFINITY),
+        ] {
+            if width.is_finite() && width >= domain.len() {
+                continue;
+            }
+            let active = (view.len() - width.min(domain.len())).abs() < 0.5;
+            presets = presets.child(btn(key, self.t(key), active, cx, move |v, _, _| {
+                v.navigate_chart(Navigation::Width(width));
+            }));
+        }
+        status = status.child(div().flex_1()).child(presets);
+        let window = &series.data.window;
         let mut markers = vec![];
-        let mut buttons = row().flex_wrap().gap_2();
-        if !cycle {
-            for (i, r) in rows(self.get(Slot::Account), "reset_records")
-                .iter()
-                .enumerate()
+        let mut reset_count = 0;
+        let mut resets = row().flex_wrap().gap_1();
+        let records = rows(self.get(Slot::Account), "reset_records");
+        let times = &self.timeline.reset_times;
+        let from = times.partition_point(|(t, _)| *t <= datetime(view.start));
+        let to = times.partition_point(|(t, _)| *t <= datetime(view.end));
+        for &(at, i) in times[from..to].iter().rev() {
+            let record = &records[i];
+            if num(&record["window_minutes"]) != num(&window["window_minutes"])
+                || record["limit_id"] != window["limit_id"]
             {
-                if num(&r["window_minutes"]) != num(&data["window_minutes"])
-                    || r["limit_id"] != data["limit_id"]
-                {
-                    continue;
-                }
-                let Some(at) = stamp(&r["reset_at"]).filter(|t| *t > start && *t <= end) else {
-                    continue;
-                };
-                let pos = fraction(at) * values.len() as f32;
-                let bin = (pos.ceil() as usize).saturating_sub(1);
-                let edge = values
-                    .get(bin)
-                    .and_then(|r| stamp(&r["fetched_at"]))
-                    .map_or(pos.round(), |t| (bin + usize::from(t < at)) as f32);
-                markers.push(edge / values.len() as f32);
-                buttons = buttons.child(btn(
+                continue;
+            }
+            let t = at.timestamp_micros() as f64 / 1_000_000.;
+            // Snap the reset to the edge that keeps the sampled value on the correct side.
+            let pos = view.fraction(t) * BINS as f32;
+            let bin = (pos.ceil() as usize).saturating_sub(1);
+            let edge = samples
+                .binary_search_by_key(&bin, |(i, _)| *i)
+                .map_or(pos.round(), |i| {
+                    (bin + usize::from(samples[i].1.at < t)) as f32
+                });
+            let marker = edge / BINS as f32;
+            if markers.last() != Some(&marker) {
+                markers.push(marker);
+            }
+            reset_count += 1;
+            if reset_count <= 5 {
+                resets = resets.child(btn(
                     format!("marker-{i}"),
                     format!(
                         "{} {}",
@@ -86,29 +201,68 @@ impl Board {
                 ));
             }
         }
-        let last = points.len() - 1;
+
+        let mut body = panel(cx)
+            .child(header)
+            .child(div().h(px(1.)).bg(cx.theme().border))
+            .child(status)
+            .child(self.chart_area(points, markers, false, cx))
+            .child(self.time_axis(datetime(view.start), datetime(view.end), cx))
+            .child(self.navigator(series, cx));
+        if reset_count > 0 {
+            if reset_count > 5 {
+                resets = resets.child(note(self.t("moreResets"), cx));
+            }
+            body = body.child(resets);
+        }
+        let changes = &series.increases;
+        let start = changes.partition_point(|(t, _, _)| *t < view.start);
+        let end = changes.partition_point(|(t, _, _)| *t <= view.end);
+        for (time, before, after) in changes[start..end].iter().rev() {
+            body = body.child(note(
+                self.labels.fill(
+                    "sameCycleIncrease",
+                    &[
+                        ("time", self.date(&Value::from(*time))),
+                        ("before", percent(&Value::from(*before))),
+                        ("after", percent(&Value::from(*after))),
+                    ],
+                ),
+                cx,
+            ));
+        }
+        body
+    }
+
+    fn time_axis(&self, start: DateTime<Utc>, end: DateTime<Utc>, cx: &App) -> Div {
+        let dt = |t: DateTime<Utc>| {
+            t.with_timezone(&self.tz)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        };
+        row()
+            .pl(px(44.))
+            .justify_between()
+            .child(note(dt(start), cx))
+            .child(note(dt(end), cx))
+    }
+
+    fn chart_area(
+        &self,
+        points: Vec<Sample>,
+        markers: Vec<f32>,
+        cycle: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let last = points.len().saturating_sub(1);
         let index = self.hover.unwrap_or(last).min(last);
-        let current = &points[index];
-        let label = format!(
-            "{}    {:.1}%    {}",
-            if cycle {
-                self.t("usedQuota")
-            } else {
-                self.labels.window_name(data)
-            },
-            current.y * 100.,
-            current
-                .at
-                .with_timezone(&self.tz)
-                .format("%Y-%m-%d %H:%M:%S")
-        );
         let color = accent(cx);
         let border = cx.theme().border;
         let rect = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measure = rect.clone();
         let points = Rc::new(points);
         let paint = points.clone();
-        let count = values.len();
+        let count = BINS;
         let chart = canvas(
             move |b, _, _| measure.set(b),
             move |b, _, w, _| {
@@ -160,7 +314,7 @@ impl Board {
                         ));
                     }
                 }
-                let s = &paint[index];
+                let Some(s) = paint.get(index) else { return };
                 w.paint_quad(fill(
                     Bounds::new(point_at(s.x, 1.), size(px(1.), b.size.height)),
                     color,
@@ -173,13 +327,24 @@ impl Board {
             },
         )
         .size_full();
+        let region = rect.clone();
         let area = div()
             .id("quota-plot")
             .track_focus(&self.plot_focus)
             .h(px(156.))
             .w_full()
             .child(chart)
+            .when(!cycle, |d| {
+                d.cursor(if self.timeline.dragging() {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+            })
             .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
+                if points.is_empty() || v.timeline.dragging() {
+                    return;
+                }
                 let bounds = rect.get();
                 let x = f32::from(e.position.x - bounds.origin.x)
                     / f32::from(bounds.size.width).max(1.);
@@ -190,47 +355,48 @@ impl Board {
                 }
             }))
             .on_hover(cx.listener(|v, hover: &bool, _, cx| {
-                if !hover {
-                    v.hover = None;
+                if !hover && v.hover.take().is_some() {
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, _, w, cx| w.focus(&v.plot_focus, cx)),
+                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                    w.focus(&v.plot_focus, cx);
+                    if !cycle {
+                        let b = region.get();
+                        v.timeline.begin(
+                            e.position.x.into(),
+                            b.origin.x.into(),
+                            b.size.width.into(),
+                            DragKind::Detail,
+                        );
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
-                v.hover = match e.keystroke.key.as_str() {
-                    "left" => Some(index.saturating_sub(1)),
-                    "right" => Some((index + 1).min(last)),
-                    "home" => Some(0),
-                    "end" | "escape" => None,
+                match e.keystroke.key.as_str() {
+                    "pageup" if !cycle => v.navigate_chart(Navigation::Step(-1.)),
+                    "pagedown" if !cycle => v.navigate_chart(Navigation::Step(1.)),
+                    "left" => v.hover = Some(index.saturating_sub(1)),
+                    "right" => v.hover = Some((index + 1).min(last)),
+                    "home" => v.hover = Some(0),
+                    "end" | "escape" => v.hover = None,
                     _ => return,
-                };
+                }
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let dt = |t: DateTime<Utc>| t.with_timezone(&self.tz).format("%m/%d %H:%M").to_string();
-        col()
+        row()
             .gap_2()
-            .child(title(label))
             .child(
-                row()
-                    .gap_2()
-                    .child(
-                        col()
-                            .h(px(164.))
-                            .justify_between()
-                            .children(["100%", "50%", "0%"].map(|s| note(s, cx))),
-                    )
-                    .child(div().flex_1().child(area)),
-            )
-            .child(
-                row()
+                col()
+                    .w(px(36.))
+                    .h(px(164.))
                     .justify_between()
-                    .child(note(dt(start), cx))
-                    .child(note(dt(end), cx)),
+                    .children(["100%", "50%", "0%"].map(|s| note(s, cx))),
             )
-            .child(buttons)
+            .child(div().flex_1().child(area))
     }
 }

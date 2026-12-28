@@ -8,6 +8,8 @@ mod history;
 mod rpc;
 mod value;
 
+pub use archive::{QuotaPoint, QuotaSeries};
+
 use crate::db;
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
@@ -658,6 +660,32 @@ impl QuotaRequest {
             _ => bail!("405:Method Not Allowed"),
         })
     }
+}
+
+/// Native charts keep the readings in memory and request only appended rows.
+/// Capture the account under the lock, then release it before scanning history.
+pub fn usage_timeline(
+    service: &Mutex<QuotaService>,
+    c: &Connection,
+    scope: &str,
+    after: Option<f64>,
+) -> Result<Vec<QuotaSeries>> {
+    let (home, account, end) = {
+        let service = service
+            .lock()
+            .map_err(|_| anyhow!("503:额度读数历史读取失败，请稍后重试。"))?;
+        let q = &service.cached;
+        let last = stamp(&q["fetched_at"]).or_else(|| stamp(&q["history_fetched_at"]));
+        let (Some(key), Some(end)) = (&service.history_key, last) else {
+            return Ok(vec![]);
+        };
+        if q["reset_history_scope"] != scope || after.is_some_and(|t| t >= end) {
+            return Ok(vec![]);
+        }
+        (service.home_key.clone(), key.clone(), end)
+    };
+    archive::series(c, &home, &account, after, end)
+        .map_err(|_| anyhow!("503:额度读数历史读取失败，请稍后重试。"))
 }
 
 /// Capture the account, reading and credit index together. Release the RPC lock

@@ -164,6 +164,65 @@ pub(super) fn timeline(
     Ok(visible)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaPoint {
+    pub at: f64,
+    pub remaining: f64,
+    pub deadline: Option<f64>,
+}
+
+pub struct QuotaSeries {
+    pub window: Value,
+    pub readings: Vec<QuotaPoint>,
+}
+
+// Unlike the paged web report, a draggable chart needs to re-bin the original
+// readings at arbitrary scales. Keep only the fields used for that purpose.
+pub(super) fn series(
+    c: &Connection,
+    home: &str,
+    key: &str,
+    after: Option<f64>,
+    end: f64,
+) -> Result<Vec<QuotaSeries>> {
+    let mut query = c.prepare(
+        "SELECT fetched_at,payload_json FROM quota_account_reads
+         WHERE home_key=? AND account_key=? AND fetched_at>? AND fetched_at<=?
+         ORDER BY fetched_at",
+    )?;
+    let mut rows = query.query(params![home, key, after.unwrap_or(f64::MIN), end])?;
+    let mut series = Vec::<QuotaSeries>::new();
+    let mut ids = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let at: f64 = row.get(0)?;
+        if super::epoch(at).is_none() {
+            continue;
+        }
+        let payload: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        for w in values(&payload["windows"]) {
+            let minutes = n(&w["window_minutes"]);
+            let remaining = n(&w["remaining_percent"]);
+            if !minutes.is_finite() || minutes <= 0. || !(0. ..=100.).contains(&remaining) {
+                continue;
+            }
+            let id = w["limit_id"].as_str().unwrap_or_default();
+            let i = *ids.entry((id.to_string(), minutes.to_bits())).or_insert_with(|| {
+                series.push(QuotaSeries {
+                    window: json!({"limit_id": id, "limit_name": w["limit_name"], "window_minutes": minutes}),
+                    readings: Vec::new(),
+                });
+                series.len() - 1
+            });
+            series[i].readings.push(QuotaPoint {
+                at,
+                remaining,
+                deadline: super::number(&w["resets_at"]),
+            });
+        }
+    }
+    Ok(series)
+}
+
 pub(super) fn usage(c: &Connection, home: &str, key: &str, end: f64) -> Result<Value> {
     const MAX: f64 = 28. * 86400.;
     const COUNT: usize = 64;

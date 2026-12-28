@@ -159,6 +159,38 @@ fn rolling_zero_never_invents_an_early_reset() {
 }
 
 #[test]
+fn native_timeline_is_scoped_incremental_and_preserves_long_gaps() {
+    let (_tmp, mut c, mut service) = fixture();
+    let end = BASE + 400. * 86400.;
+    for (time, used) in [(BASE, 7.), (end - 120., 13.), (end, 28.)] {
+        service.record(&mut c, Some("a".into()), reading(used, time + 5. * H), time);
+    }
+    let mut foreign = reading(99., end);
+    foreign["fetched_at"] = json!(iso(BASE + H));
+    archive::save(&c, "elsewhere", "a", &foreign).unwrap();
+    archive::save(&c, &service.home_key, "b", &foreign).unwrap();
+    let scope = service.cached["reset_history_scope"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let locked = Mutex::new(service);
+    let result = usage_timeline(&locked, &c, &scope, None).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].readings.len(), 3);
+    assert_eq!(result[0].readings[0].at, BASE);
+    assert_eq!(result[0].readings[2].remaining, 72.);
+    let update = usage_timeline(&locked, &c, &scope, Some(end - 120.)).unwrap();
+    assert_eq!(update[0].readings.len(), 1);
+    assert_eq!(update[0].readings[0].at, end);
+    assert!(usage_timeline(&locked, &c, &scope, Some(end))
+        .unwrap()
+        .is_empty());
+    assert!(usage_timeline(&locked, &c, "previous-account", None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn archive_usage_tracks_gaps_and_deadline_corrections() {
     let (_tmp, mut c, mut service) = fixture();
     for (secs, used, deadline) in [
