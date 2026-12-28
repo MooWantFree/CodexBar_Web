@@ -114,7 +114,7 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
         }
     });
     let app = gpui_kit::application()
-        .with_assets(assets::AllAssets)
+        .with_assets(crate::icons::ReportAssets)
         .with_quit_mode(QuitMode::Explicit);
     let wake = tx.clone();
     app.on_reopen(move |_| {

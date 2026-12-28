@@ -2,7 +2,7 @@
 use crate::{
     Board,
     model::{Page, stamp},
-    view::{SIDEBAR_WIDTH, accent, app_mark, bg, hint, note, row, title},
+    view::{PAGE_INSET, SIDEBAR_WIDTH, accent, app_mark, bg, hint, note, row, title},
 };
 #[cfg(windows)]
 use gpui_kit::component::Sizable;
@@ -47,7 +47,7 @@ impl Board {
             .h_full()
             .flex_shrink_0()
             .gap_2()
-            .pl_5()
+            .pl(PAGE_INSET)
             .when(!left_controls, |bar| {
                 bar.w(SIDEBAR_WIDTH)
                     .bg(cx.theme().background)
@@ -85,7 +85,7 @@ impl Board {
             let blue = accent(cx);
             let scan = self
                 .scan_button(cx)
-                .icon(Icon::default().path("icons/scan-line.svg"))
+                .icon(Icon::default().path("report/scan.svg"))
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .color(blue.opacity(0.5))
@@ -146,7 +146,7 @@ impl Board {
         let heading = div()
             .flex_1()
             .min_w_0()
-            .px_5()
+            .px(PAGE_INSET)
             .truncate()
             .font_weight(FontWeight::BOLD)
             .text_size(px(21.))

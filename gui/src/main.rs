@@ -6,6 +6,7 @@ mod chrome;
 mod dates;
 mod desktop;
 mod grid;
+mod icons;
 mod locale;
 mod model;
 mod plot;

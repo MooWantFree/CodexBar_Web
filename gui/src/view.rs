@@ -1,8 +1,8 @@
-use crate::{Board, model::*};
+use crate::{Board, board::Feedback, model::*};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable, Sizable, Theme,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         tooltip::Tooltip,
     },
     prelude::FluentBuilder,
@@ -10,6 +10,122 @@ use gpui_kit::{
 };
 
 pub(crate) const SIDEBAR_WIDTH: Pixels = px(185.);
+
+pub fn color(cx: &App, light: u32, dark: u32) -> Hsla {
+    rgb(if cx.theme().is_dark() { dark } else { light }).into()
+}
+pub fn ink(cx: &App) -> Hsla {
+    color(cx, 0x23334d, 0xe0e7f2)
+}
+pub fn muted(cx: &App) -> Hsla {
+    color(cx, 0x5e6e85, 0xa0aec2)
+}
+pub fn rule(cx: &App) -> Hsla {
+    color(cx, 0xe9eef5, 0x252b35)
+}
+pub fn edge(cx: &App) -> Hsla {
+    color(cx, 0xdfe6ef, 0x303844)
+}
+pub fn surface(cx: &App) -> Hsla {
+    color(cx, 0xffffff, 0x12161e)
+}
+
+pub const PAGE_INSET: Pixels = px(20.);
+pub const PANEL_INSET: Pixels = px(16.);
+pub const PANEL_GAP: Pixels = px(12.);
+pub const CARD_RADIUS: Pixels = px(8.);
+pub const CONTROL_RADIUS: Pixels = px(6.);
+pub const FORM_LABEL: Pixels = px(170.);
+pub const FORM_GAP: Pixels = px(8.);
+
+pub fn content_width(w: &Window) -> f32 {
+    f32::from(w.bounds().size.width - SIDEBAR_WIDTH - PAGE_INSET * 2.)
+}
+
+pub fn warning(cx: &App) -> Hsla {
+    color(cx, 0x995009, 0xffc579)
+}
+
+// Keep the platform UI font on other desktops. All Windows faces come from
+// the local system, including the locale-specific CJK fallback.
+#[cfg(windows)]
+fn windows_face(cx: &App) -> &'static str {
+    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let names = cx.text_system().all_font_names();
+        ["Segoe UI Variable", "Segoe UI Variable Text", "Segoe UI"]
+            .into_iter()
+            .find(|name| names.iter().any(|installed| installed == name))
+            .unwrap_or(".SystemUIFont")
+    })
+}
+
+pub fn apply_report_theme(cx: &mut App) {
+    let head = color(cx, 0xf6f8fc, 0x1b212c);
+    let canvas = surface(cx);
+    let hover = color(cx, 0xf2f7ff, 0x1d293b);
+    let active = subtle(cx);
+    #[cfg(windows)]
+    let family = windows_face(cx);
+    Theme::update(cx, |theme| {
+        theme.radius = CONTROL_RADIUS;
+        theme.radius_lg = CARD_RADIUS;
+        #[cfg(windows)]
+        {
+            theme.font_family = family.into();
+        }
+        theme.colors.table = canvas;
+        theme.colors.table_head = head;
+        theme.colors.table_active = active;
+        theme.colors.table_hover = hover;
+        // GPUI also uses this color for the header resize handles. Keep
+        // the full hit areas and draw the horizontal rules on actual rows.
+        theme.colors.table_row_border = transparent_black();
+    });
+}
+
+pub fn ui_font(cx: &App, labels: &crate::locale::Labels) -> Font {
+    #[cfg(windows)]
+    let mut face = font(windows_face(cx));
+    #[cfg(not(windows))]
+    let mut face = font(cx.theme().font_family.clone());
+    #[cfg(windows)]
+    {
+        let names = if labels.japanese() {
+            vec![
+                "Yu Gothic UI".into(),
+                "Meiryo UI".into(),
+                "Microsoft YaHei UI".into(),
+            ]
+        } else {
+            vec!["Microsoft YaHei UI".into(), "Yu Gothic UI".into()]
+        };
+        face.fallbacks = Some(FontFallbacks(names.into()));
+    }
+    #[cfg(not(windows))]
+    let _ = labels;
+    static FIGURES: std::sync::LazyLock<FontFeatures> =
+        std::sync::LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1)].into()));
+    face.features = FIGURES.clone();
+    face
+}
+
+// Measure only the visible labels, using the same font runs as GPUI's
+// renderer. The window text system caches the resulting line layouts.
+pub fn text_width(w: &Window, text: impl Into<SharedString>, size: f32, weight: FontWeight) -> f32 {
+    let text = text.into();
+    if text.contains(['\n', '\r']) {
+        return f32::INFINITY;
+    }
+    let mut style = w.text_style();
+    style.font_weight = weight;
+    let run = style.to_run(text.len());
+    f32::from(
+        w.text_system()
+            .layout_line(text, px(size), &[run], None)
+            .width,
+    )
+}
 
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
@@ -21,12 +137,12 @@ pub fn app_mark() -> Div {
     row()
         .size(px(30.))
         .justify_center()
-        .rounded_md()
-        .bg(rgb(0x2869d4))
+        .items_end()
+        .pb(px(7.))
+        .rounded(px(7.5))
+        .bg(rgb(0x2766da))
         .gap(px(3.))
-        .children(
-            [8., 16., 11.].map(|h| div().w(px(3.)).h(px(h)).bg(gpui_kit::white()).rounded_sm()),
-        )
+        .children([7., 15., 11.].map(|h| div().w(px(4.)).h(px(h)).bg(gpui_kit::white())))
 }
 pub fn accent(cx: &App) -> Hsla {
     if cx.theme().is_dark() {
@@ -49,17 +165,19 @@ pub fn bg(cx: &App) -> Hsla {
         rgb(0xf4f6fa).into()
     }
 }
+pub fn panel_frame(d: Div, cx: &App) -> Div {
+    d.rounded(CARD_RADIUS)
+        .border_1()
+        .border_color(edge(cx))
+        .bg(surface(cx))
+}
 pub fn panel(cx: &App) -> Div {
-    col()
+    panel_frame(col(), cx)
         .w_full()
         .min_w_0()
-        .gap_3()
+        .gap(PANEL_GAP)
         .flex_shrink_0()
-        .p_4()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background)
+        .p(PANEL_INSET)
 }
 pub fn title(s: impl Into<SharedString>) -> Div {
     div()
@@ -70,7 +188,7 @@ pub fn title(s: impl Into<SharedString>) -> Div {
 pub fn note(s: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_size(px(12.))
-        .text_color(cx.theme().muted_foreground)
+        .text_color(muted(cx))
         .child(s.into())
 }
 pub fn hint(id: impl Into<ElementId>, d: Div, text: String) -> Stateful<Div> {
@@ -80,35 +198,63 @@ pub fn hint(id: impl Into<ElementId>, d: Div, text: String) -> Stateful<Div> {
 pub fn btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
-    active: bool,
+    primary: bool,
     cx: &mut Context<Board>,
     action: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
 ) -> Button {
     Button::new(id.into())
         .label(label)
         .small()
-        .when(active, |b| b.primary())
-        .when(!active, |b| b.ghost())
+        .rounded(CONTROL_RADIUS)
+        .when(primary, |b| b.primary())
+        .when(!primary, |b| b.ghost())
         .on_click(cx.listener(move |v, _, w, cx| {
-            v.notice.clear();
-            v.error.clear();
+            v.feedback = None;
             action(v, w, cx);
             cx.notify();
         }))
+}
+pub fn open_button(button: Button, cx: &App) -> Button {
+    button
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(accent(cx))
+                .foreground(accent(cx))
+                .hover(subtle(cx))
+                .active(subtle(cx)),
+        )
+        .outline()
+}
+pub fn selection(button: Button, selected: bool, cx: &App) -> Button {
+    button.toggled(selected).when(selected, |b| {
+        b.custom(
+            ButtonCustomVariant::new(cx)
+                .color(accent(cx).opacity(0.60))
+                .foreground(accent(cx))
+                .hover(color(cx, 0xdceaff, 0x303f59))
+                .active(subtle(cx)),
+        )
+    })
+}
+pub fn option_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &mut Context<Board>,
+    action: impl Fn(&mut Board, &mut Window, &mut Context<Board>) + 'static,
+) -> Button {
+    selection(btn(id, label, false, cx, action), selected, cx)
 }
 pub fn scroller(key: impl Into<SharedString>) -> Stateful<Div> {
     col()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .gap_3()
-        .pr_1()
-        .pb_2()
+        .gap(PANEL_GAP)
         .id(key.into())
         .overflow_y_scroll()
 }
-pub fn metric(label: Div, value: String, color: Hsla, sub: String, cx: &App) -> Div {
-    let size = if value.chars().count() > 14 { 17. } else { 22. };
+pub fn metric(label: Div, value: String, color: Hsla, sub: String, size: f32, cx: &App) -> Div {
     col()
         .flex_1()
         .min_w_0()
@@ -122,7 +268,7 @@ pub fn metric(label: Div, value: String, color: Hsla, sub: String, cx: &App) -> 
                 .text_color(color)
                 .child(value),
         )
-        .when(!sub.is_empty(), |d| d.child(note(sub, cx).truncate()))
+        .when(!sub.is_empty(), |d| d.child(note(sub, cx)))
 }
 impl Board {
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -142,19 +288,39 @@ impl Board {
             }
             let active = self.prefs.page == page;
             let icon = [
-                "layout-dashboard",
-                "calendar-days",
-                "folder-open",
-                "messages-square",
-                "rotate-ccw-clock",
+                "board",
+                "calendar_ltr",
+                "folder_open",
+                "chat_multiple",
+                "history",
                 "calculator",
-                "settings-2",
+                "settings",
             ][i];
+            let label = self.t(page.label());
+            let short = match page {
+                Page::Projects | Page::Sessions if self.labels.japanese() => {
+                    self.t(if page == Page::Projects {
+                        "navProjects"
+                    } else {
+                        "navSessions"
+                    })
+                }
+                _ => label.clone(),
+            };
+            let focus = accent(cx);
             side = side.child(
                 row()
                     .id(("nav", i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .focusable()
+                    .tab_index(0)
+                    .border_2()
+                    .border_color(transparent_black())
+                    .focus_visible(move |s| s.border_color(focus))
                     .h(px(39.))
-                    .px_3()
+                    .px(px(10.))
                     .gap_3()
                     .rounded_md()
                     .cursor_pointer()
@@ -171,15 +337,16 @@ impl Board {
                     })
                     .child(
                         svg()
-                            .path(format!("icons/{icon}.svg"))
+                            .path(format!("report/{icon}.svg"))
                             .size(px(16.))
+                            .flex_shrink_0()
                             .text_color(if active {
                                 accent(cx)
                             } else {
                                 cx.theme().muted_foreground
                             }),
                     )
-                    .child(self.t(page.label()))
+                    .child(div().min_w_0().truncate().child(short))
                     .on_click(cx.listener(move |v, _, w, cx| v.go(page, w, cx))),
             );
         }
@@ -203,29 +370,36 @@ impl Board {
         )
         .disabled(busy)
     }
-    pub fn price_toggle(&self, cx: &mut Context<Self>) -> Button {
-        let current = self.prefs.range.current;
-        btn(
-            "priceMode",
-            format!(
-                "{}  ⇄",
-                self.t(if current {
-                    "recalculateAtCurrentPrices"
-                } else {
-                    "savedPriceEstimate"
-                })
-            ),
-            false,
-            cx,
-            |v, w, cx| {
-                v.prefs.range.current = !v.prefs.range.current;
-                v.change_range(w, cx)
-            },
-        )
-        .tooltip(self.t(if current {
-            "currentPriceDescription"
-        } else {
-            "snapshotPriceDescription"
+    pub fn price_toggle(&self, cx: &mut Context<Self>) -> Div {
+        row().gap_1().children([false, true].map(|current| {
+            let key = if current {
+                "priceCurrent"
+            } else {
+                "priceSaved"
+            };
+            let label = self.t(if current {
+                "recalculateAtCurrentPrices"
+            } else {
+                "savedPriceEstimate"
+            });
+            option_btn(
+                key,
+                self.t(key),
+                self.prefs.range.current == current,
+                cx,
+                move |v, w, cx| {
+                    if v.prefs.range.current != current {
+                        v.prefs.range.current = current;
+                        v.change_range(w, cx);
+                    }
+                },
+            )
+            .accessibility_label(label)
+            .tooltip(self.t(if current {
+                "currentPriceDescription"
+            } else {
+                "snapshotPriceDescription"
+            }))
         }))
     }
     fn filters(&self, cx: &mut Context<Self>) -> Div {
@@ -238,7 +412,7 @@ impl Board {
             (90, "last90Days"),
             (0, "allTime"),
         ] {
-            quick = quick.child(btn(
+            quick = quick.child(option_btn(
                 k,
                 self.t(k),
                 range.days == Some(days),
@@ -250,9 +424,10 @@ impl Board {
         let modes = row()
             .gap_1()
             .child(self.price_toggle(cx))
+            .child(div().mx_1().h(px(16.)).w(px(1.)).bg(edge(cx)))
             .children([false, true].map(|hour| {
                 let k = if hour { "hourly" } else { "daily" };
-                btn(k, self.t(k), range.hourly == hour, cx, move |v, _, _| {
+                option_btn(k, self.t(k), range.hourly == hour, cx, move |v, _, _| {
                     v.prefs.range.hourly = hour;
                     v.tables.clear("ledger");
                     v.tables.clear("projectDays");
@@ -273,6 +448,15 @@ impl Board {
             .gap_3()
             .flex_wrap()
             .child(note(format!("{desc}   ·   {}", self.tz), cx));
+        if range.exact.is_some() {
+            meta = meta.child(btn(
+                "return-resets",
+                self.t("backResets"),
+                false,
+                cx,
+                |v, w, cx| v.go(Page::Resets, w, cx),
+            ));
+        }
         let report = self.get(match self.prefs.page {
             Page::Sessions => Slot::Sessions,
             Page::Projects => Slot::Projects,
@@ -301,44 +485,107 @@ impl Board {
         }
         bar.child(meta)
     }
-    pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let scan = self.host.service.status.read().unwrap()["scan"].clone();
-        let mut msg = self.error.clone();
-        if msg.is_empty() && scan["state"] == "error" {
-            msg = self.labels.backend(txt(&scan["error"]));
+        let scan_error = scan["state"] == "error" && self.dismissed_scan.as_ref() != Some(&scan);
+        let (message, source, failure) = match &self.feedback {
+            Some(Feedback::Error { message, source }) => (message.clone(), *source, true),
+            _ if scan_error => (
+                self.labels.backend(txt(&scan["error"])),
+                Some(Slot::Scan),
+                true,
+            ),
+            Some(Feedback::Saved(label)) => (label.clone(), None, false),
+            _ => return None,
+        };
+        let fg = if failure {
+            color(cx, 0xa43c1d, 0xffac91)
+        } else {
+            accent(cx)
+        };
+        let symbol = if failure {
+            "report/error_circle.svg"
+        } else {
+            "report/checkmark.svg"
+        };
+        let mut bar = panel_frame(row(), cx)
+            .gap_2()
+            .px_3()
+            .py_2()
+            .flex_shrink_0()
+            .occlude()
+            .child(
+                svg()
+                    .path(symbol)
+                    .size(px(16.))
+                    .text_color(fg)
+                    .flex_shrink_0(),
+            )
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .max_h(px(112.))
+                    .id("status-message")
+                    .overflow_y_scroll()
+                    .child(note(message, cx).text_color(fg)),
+            );
+        // A retry must repeat the failed read, never silently resubmit a
+        // changed form, write a file or start an unrelated account refresh.
+        if let Some(slot) = source
+            && !matches!(
+                slot,
+                Slot::Home | Slot::Proxy | Slot::Override | Slot::Export
+            )
+        {
+            bar = bar.child(
+                btn(
+                    "retry",
+                    self.t("retry"),
+                    false,
+                    cx,
+                    move |v, w, cx| match slot {
+                        Slot::Scan => v.start(slot, Job::Scan { quota: false }, w, cx),
+                        Slot::Account => v.account(true, w, cx),
+                        Slot::Config => v.start(slot, Job::Config, w, cx),
+                        Slot::Refresh => v.start(slot, Job::Refresh, w, cx),
+                        Slot::Session | Slot::Project => v.load_detail(w, cx),
+                        _ => v.load(w, cx),
+                    },
+                )
+                .disabled(self.results.pending(slot)),
+            );
         }
-        if !msg.is_empty() {
-            return row()
-                .gap_2()
-                .child(div().flex_1().text_color(rgb(0xd77939)).child(msg))
-                .child(btn("retry", self.t("retry"), false, cx, |v, w, cx| {
-                    v.account(false, w, cx);
-                    v.load(w, cx)
-                }));
-        }
-        if !self.notice.is_empty() {
-            return note(self.notice.clone(), cx).text_color(accent(cx));
-        }
-        div()
+        let dismiss = self.t("dismissMessage");
+        Some(
+            bar.child(
+                Button::new("dismiss-message")
+                    .ghost()
+                    .small()
+                    .icon(component::Icon::default().path("report/dismiss.svg"))
+                    .accessibility_label(dismiss.clone())
+                    .tooltip(dismiss)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if source == Some(Slot::Scan) {
+                            v.dismissed_scan = Some(scan.clone());
+                        }
+                        v.feedback = None;
+                        cx.notify();
+                    })),
+            ),
+        )
     }
     fn render_main(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = col()
             .h_full()
             .min_w_0()
             .flex_1()
-            .px_5()
+            .px(PAGE_INSET)
             .pt_2()
-            .pb_5()
-            .gap_3();
+            .pb(PAGE_INSET)
+            .gap(PANEL_GAP);
         if self.prefs.page.usage() {
             body = body.child(self.filters(cx));
-        }
-        let banner = self.banner(cx);
-        if !self.error.is_empty()
-            || !self.notice.is_empty()
-            || self.host.service.status.read().unwrap()["scan"]["state"] == "error"
-        {
-            body = body.child(banner);
         }
         let content = match self.prefs.page {
             Page::Overview => self.overview(w, cx),
@@ -349,22 +596,32 @@ impl Board {
             Page::Settings => self.settings(w, cx),
         };
         col().size_full().child(self.title_bar(w, cx)).child(
-            row()
-                .min_h_0()
-                .flex_1()
-                .child(self.sidebar(cx))
-                .child(body.child(content)),
+            row().min_h_0().flex_1().child(self.sidebar(cx)).child(
+                body.relative()
+                    .child(content)
+                    .when_some(self.banner(cx), |d, banner| {
+                        d.child(
+                            banner
+                                .absolute()
+                                .left(PAGE_INSET)
+                                .right(PAGE_INSET)
+                                .bottom(PAGE_INSET)
+                                .shadow_md(),
+                        )
+                    }),
+            ),
         )
     }
 }
 impl Render for Board {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.quick {
-            return self.quick_panel(cx);
+            return self.quick_panel(cx).font(ui_font(cx, &self.labels));
         }
         let content = self.render_main(w, cx);
         div()
             .size_full()
+            .font(ui_font(cx, &self.labels))
             .text_size(px(14.))
             .bg(bg(cx))
             .text_color(cx.theme().foreground)

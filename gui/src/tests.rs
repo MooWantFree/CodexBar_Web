@@ -170,9 +170,42 @@ fn localized_labels_cover_navigation_and_injected_values() {
             "windowMaximize",
             "windowRestore",
             "windowClose",
+            "navProjects",
+            "navSessions",
+            "sessionsShort",
+            "projectsShort",
+            "priceSaved",
+            "priceCurrent",
+            "shortPartial",
+            "outputShort",
+            "showAllDates",
+            "clearSearch",
+            "noMatches",
+            "expandSession",
+            "collapseSession",
+            "pickResets",
+            "pickSecondReset",
+            "backResets",
+            "backHistory",
+            "fullUsd",
+            "fullCredit",
+            "panColumns",
+            "resizePane",
+            "dismissMessage",
+            "invalidPrice",
+            "emptyRates",
         ] {
             assert_ne!(l.get(key), key);
         }
+        for (key, field) in [
+            ("moreTrends", "count"),
+            ("uncachedShort", "n"),
+            ("reasoningShort", "n"),
+        ] {
+            let value = l.fill(key, &[(field, "42".into())]);
+            assert!(value.contains("42") && !value.contains("{{"), "{value}");
+        }
+        assert_ne!(l.get("pickSecondReset"), l.get("nextReset"));
         let cost = l.fill("standardRateFallback", &[("count", "3".into())]);
         assert!(cost.contains('3') && !cost.contains("{{"), "{cost}");
         assert!(

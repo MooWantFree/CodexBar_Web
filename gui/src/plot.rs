@@ -91,9 +91,14 @@ impl Board {
         };
         let domain = series.domain();
         let view = series.view();
+        let single = self.timeline.series.len() == 1;
         let mut header = row().gap_2().flex_wrap();
         for (i, item) in self.timeline.series.iter().enumerate() {
-            header = header.child(btn(
+            if single {
+                header = header.child(title(self.labels.window_name(&item.data.window)));
+                break;
+            }
+            header = header.child(option_btn(
                 format!("window-{i}"),
                 self.labels.window_name(&item.data.window),
                 i == self.timeline.selected,
@@ -105,12 +110,10 @@ impl Board {
                 },
             ));
         }
-        header = header.child(div().flex_1()).child(
-            btn("latest", self.t("latestUsage"), false, cx, |v, _, _| {
-                v.navigate_chart(Navigation::Latest);
-            })
-            .disabled(view.end >= domain.end),
-        );
+        let latest = btn("latest", self.t("latestUsage"), false, cx, |v, _, _| {
+            v.navigate_chart(Navigation::Latest);
+        })
+        .disabled(view.end >= domain.end);
 
         let samples = bins(&series.data.readings, view, BINS);
         let points: Vec<_> = samples
@@ -153,11 +156,25 @@ impl Board {
                 continue;
             }
             let active = (view.len() - width.min(domain.len())).abs() < 0.5;
-            presets = presets.child(btn(key, self.t(key), active, cx, move |v, _, _| {
+            presets = presets.child(option_btn(key, self.t(key), active, cx, move |v, _, _| {
                 v.navigate_chart(Navigation::Width(width));
             }));
         }
-        status = status.child(div().flex_1()).child(presets);
+        let controls = if single {
+            col().child(
+                header
+                    .child(status)
+                    .child(div().flex_1())
+                    .child(presets)
+                    .child(latest),
+            )
+        } else {
+            col()
+                .gap_3()
+                .child(header.child(div().flex_1()).child(latest))
+                .child(div().h(px(1.)).bg(rule(cx)))
+                .child(status.child(div().flex_1()).child(presets))
+        };
         let window = &series.data.window;
         let mut markers = vec![];
         let records = rows(self.get(Slot::Account), "reset_records");
@@ -187,9 +204,7 @@ impl Board {
         }
 
         panel(cx)
-            .child(header)
-            .child(div().h(px(1.)).bg(cx.theme().border))
-            .child(status)
+            .child(controls)
             .child(self.chart_area(points, markers, false, cx))
             .child(self.time_axis(datetime(view.start), datetime(view.end), cx))
             .child(self.navigator(series, cx))
@@ -208,19 +223,25 @@ impl Board {
             .child(note(dt(end), cx))
     }
 
-    fn reset_marker(&self, (x, at): (f32, DateTime<Utc>), cx: &mut Context<Self>) -> Stateful<Div> {
+    fn reset_marker(
+        &self,
+        (x, at): (f32, DateTime<Utc>),
+        hit: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let label = format!(
             "{} {}",
             self.t("reset"),
             at.with_timezone(&self.tz).format("%F %T")
         );
         let selected = self.selected_reset == Some(at);
+        let focus = accent(cx);
         let target = row()
             .absolute()
             .left(relative(x))
             .top_0()
-            .ml(px(-5.))
-            .w(px(10.))
+            .ml(px(-hit * 0.5))
+            .w(px(hit))
             .h_full()
             .justify_center()
             .cursor_pointer()
@@ -238,6 +259,10 @@ impl Board {
         )
         .role(Role::Button)
         .aria_label(label)
+        .aria_selected(selected)
+        .focusable()
+        .tab_index(0)
+        .focus_visible(move |d| d.border_2().border_color(focus))
         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
             // The marker moves along with a drag that starts on it.
             if let ClickEvent::Mouse(e) = e
@@ -331,7 +356,14 @@ impl Board {
             .h(px(156.))
             .w_full()
             .child(chart)
-            .children(markers.into_iter().map(|m| self.reset_marker(m, cx)))
+            .children(markers.iter().enumerate().map(|(i, &m)| {
+                // Markers run right to left. Bound the hit area by the closest
+                // neighbour even on the minimum-width desktop window.
+                let right = if i > 0 { markers[i - 1].0 } else { 2. };
+                let left = markers.get(i + 1).map_or(-1., |m| m.0);
+                let hit = ((right - m.0).min(m.0 - left) * 640.).clamp(2., 20.);
+                self.reset_marker(m, hit, cx)
+            }))
             .when(!cycle, |d| {
                 d.cursor(if self.timeline.dragging() {
                     CursorStyle::ClosedHand
@@ -359,8 +391,9 @@ impl Board {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
-                    w.focus(&v.plot_focus, cx);
+                // GPUI focuses the innermost target on mouse-down. Let a
+                // marker keep that focus while still allowing plot drags.
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
                     if !cycle {
                         let b = region.get();
                         v.timeline.begin(

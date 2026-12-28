@@ -2,7 +2,7 @@
 //! The delegate owns a projection of the result, not a database connection.
 use crate::{Board, model::*, view::*};
 use gpui_kit::{
-    component::{ActiveTheme, Sizable, table::*, tooltip::Tooltip},
+    component::{Sizable, table::*, tooltip::Tooltip},
     prelude::FluentBuilder,
     *,
 };
@@ -11,13 +11,12 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::{HashMap, HashSet, hash_map::Entry},
-    sync::LazyLock,
 };
 
 mod appearance;
 mod controls;
+pub use appearance::Tone;
 use appearance::*;
-pub use appearance::{Tone, apply_table_theme};
 
 #[derive(Clone, PartialEq)]
 pub enum Pick {
@@ -125,6 +124,9 @@ struct Grid {
     owner: WeakEntity<Board>,
     empty: String,
     short_amount: SharedString,
+    short_speed: SharedString,
+    expand_label: [String; 2],
+    count: usize,
     active: Option<Pick>,
     sorting: Option<(usize, bool)>,
     preferred: Option<Vec<f32>>,
@@ -134,10 +136,16 @@ struct Grid {
 impl Grid {
     fn replace_rows(&mut self, rows: Vec<Row>) {
         self.rows = rows;
-        self.partial_prices = self.name == "ledger"
-            && self.keys.iter().zip(&self.indices).any(|(&key, &index)| {
-                key == "api_usd_known" && self.rows.iter().any(|r| r.cells[index].partial_price())
-            });
+        self.count = if self.name == "sessions" {
+            self.rows.iter().filter(|r| r.depth == 0).count()
+        } else {
+            self.rows.len()
+        };
+        // Warn even when the user has hidden the price column.
+        self.partial_prices = self
+            .rows
+            .iter()
+            .any(|row| row.cells.iter().any(Cell::partial_price));
         // Requests are sorted and paginated by the backend.
         if self.name != "requests"
             && let Some((col, desc)) = self.sorting
@@ -146,6 +154,11 @@ impl Grid {
         }
     }
 
+    fn overflows(&self) -> bool {
+        self.viewport > px(0.)
+            && self.columns.iter().map(|c| f32::from(c.width)).sum::<f32>()
+                > f32::from(self.viewport) + 1.
+    }
     fn fit_viewport(&mut self, width: Pixels) -> bool {
         self.viewport = width;
         let Some(preferred) = &self.preferred else {
@@ -272,7 +285,11 @@ impl TableDelegate for Grid {
         div()
             .id(("report-row", r))
             .bg(if selected { subtle(cx) } else { surface(cx) })
-            .border_color(rule(cx))
+            .border_color(if r + 1 == self.rows.len() && !self.overflows() {
+                transparent_black()
+            } else {
+                rule(cx)
+            })
             .when(self.rows[r].pick.is_some(), |d| d.cursor_pointer())
             .when(selected, |d| {
                 d.relative().child(
@@ -290,16 +307,18 @@ impl TableDelegate for Grid {
     fn render_th(
         &mut self,
         i: usize,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let name = self.columns[i].name.clone();
-        let clipped = f32::from(self.columns[i].width) < estimate_text(&name) + 42.;
-        let caption = if clipped && self.keys[i] == "api_usd_known" {
-            self.short_amount.clone()
-        } else {
-            name.clone()
+        let clipped = f32::from(self.columns[i].width)
+            < text_width(w, name.clone(), 12., FontWeight::SEMIBOLD) + 42.;
+        let caption = match self.keys[i] {
+            "api_usd_known" => self.short_amount.clone(),
+            "output_tokens_per_second" if clipped => self.short_speed.clone(),
+            _ => name.clone(),
         };
+        let show_full = clipped || name != caption;
         let sortable = self.columns[i].sort.is_some();
         let selected = self.sorting.filter(|(c, _)| *c == i).map(|(_, d)| d);
         let right = numeric(self.keys[i]);
@@ -309,9 +328,9 @@ impl TableDelegate for Grid {
             muted(cx)
         };
         let arrow = match selected {
-            Some(true) => "arrow-down",
-            Some(false) => "arrow-up",
-            None => "chevrons-up-down",
+            Some(true) => "arrow_down",
+            Some(false) => "arrow_up",
+            None => "arrow_sort",
         };
         let sort_icon = || {
             div()
@@ -319,7 +338,7 @@ impl TableDelegate for Grid {
                 .when(selected.is_none(), |d| {
                     d.opacity(0.).group_hover("heading", |s| s.opacity(1.))
                 })
-                .child(glyph(arrow, 13., color))
+                .child(glyph(arrow, 14., color))
         };
         let border = accent(cx);
         let label = row()
@@ -348,14 +367,8 @@ impl TableDelegate for Grid {
                         cx.stop_propagation();
                         Grid::toggle_order(table, i, w, cx);
                     }))
-                    .on_key_down(cx.listener(move |table, e: &KeyDownEvent, w, cx| {
-                        if matches!(e.keystroke.key.as_str(), "space" | "enter") {
-                            cx.stop_propagation();
-                            Grid::toggle_order(table, i, w, cx);
-                        }
-                    }))
             })
-            .when(clipped, |d| {
+            .when(show_full, |d| {
                 d.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
             })
     }
@@ -369,7 +382,7 @@ impl TableDelegate for Grid {
             .justify_center()
             .gap_2()
             .text_color(muted(cx))
-            .child(glyph("table-2", 16., muted(cx)))
+            .child(glyph("table", 16., muted(cx)))
             .child(self.empty.clone())
     }
     fn perform_sort(
@@ -404,7 +417,7 @@ impl TableDelegate for Grid {
         &mut self,
         r: usize,
         c: usize,
-        _: &mut Window,
+        w: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let item = &self.rows[r];
@@ -420,14 +433,36 @@ impl TableDelegate for Grid {
                 let key = key.clone();
                 let owner = self.owner.clone();
                 let icon = if *expanded {
-                    "chevron-down"
+                    "chevron_down"
                 } else {
-                    "chevron-right"
+                    "chevron_right"
                 };
                 let bg = accent(cx).opacity(0.10);
+                let label = format!(
+                    "{} · {}",
+                    self.expand_label[usize::from(*expanded)],
+                    cell.text
+                );
+                let focus = accent(cx);
+                // GPUI turns Enter/Space into a single click on key-up.
+                // The expander stops mouse-down from selecting the row, so
+                // focus it explicitly before handling the click.
+                let handle = w
+                    .use_keyed_state(
+                        SharedString::from(format!("session-toggle-{key}")),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true).tab_index(0),
+                    )
+                    .read(cx)
+                    .clone();
                 line = line.child(
                     row()
                         .id(("expand", r))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .aria_expanded(*expanded)
+                        .track_focus(&handle)
+                        .focus_visible(move |s| s.border_2().border_color(focus))
                         .size(px(24.))
                         .ml(px(-5.))
                         .mr(px(3.))
@@ -436,8 +471,11 @@ impl TableDelegate for Grid {
                         .rounded_md()
                         .cursor_pointer()
                         .hover(move |d| d.bg(bg))
-                        .child(glyph(icon, 15., muted(cx)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(glyph(icon, 16., muted(cx)))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            w.focus(&handle, cx);
+                            cx.stop_propagation();
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = owner.update(cx, |v, cx| v.toggle_session(&key, cx));
@@ -448,19 +486,29 @@ impl TableDelegate for Grid {
                     row()
                         .ml(px(item.depth.min(5) as f32 * 12.))
                         .mr_2()
-                        .child(glyph("corner-down-right", 14., muted(cx))),
+                        .child(glyph("arrow_turn_right", 14., muted(cx))),
                 );
             } else {
                 line = line.child(div().w(px(22.)).flex_shrink_0());
             }
         }
         let full = cell.accessible_text();
-        let clipped = estimate_text(&cell.text)
-            + if c == 0 || shows_meter(self.keys[c]) {
-                70.
-            } else {
-                32.
-            }
+        let emphasized = matches!(self.keys[c], "api_usd_known" | "full" | "total_tokens");
+        let weight = if emphasized || matches!(cell.decoration, Decoration::Secondary(_)) {
+            FontWeight::SEMIBOLD
+        } else if c == 0 {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        };
+        let reserve = if shows_meter(self.keys[c]) {
+            76.
+        } else if c == 0 || cell.partial_price() {
+            52.
+        } else {
+            24.
+        };
+        let clipped = text_width(w, cell.text.clone(), 13., weight) + reserve
             > f32::from(self.columns[c].width);
         let tooltip = if matches!(cell.decoration, Decoration::Cost { .. }) && !cell.hint.is_empty()
         {
@@ -472,10 +520,13 @@ impl TableDelegate for Grid {
         } else {
             String::new()
         };
-        line.child(self.cell_body(r, c, cx))
-            .when(!tooltip.is_empty(), |d| {
-                d.tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
-            })
+        line.child(
+            self.cell_body(r, c, cx)
+                .id("cell-text")
+                .when(!tooltip.is_empty(), |d| {
+                    d.tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                }),
+        )
     }
 }
 pub struct Tables {
@@ -606,6 +657,9 @@ impl Board {
             owner: cx.weak_entity(),
             empty: self.t("noData"),
             short_amount: self.t("tableAmount").into(),
+            short_speed: self.t("outputShort").into(),
+            expand_label: [self.t("expandSession"), self.t("collapseSession")],
+            count: 0,
             active: self.active_pick(name),
             sorting: None,
             preferred: None,
@@ -636,7 +690,7 @@ impl Board {
                 .paddings(Edges {
                     top: px(0.),
                     bottom: px(0.),
-                    left: px(if i == 0 { 15. } else { 10. }),
+                    left: if i == 0 { PANEL_INSET } else { px(10.) },
                     right: px(12.),
                 })
                 .min_width(px(60.))
@@ -790,19 +844,10 @@ impl Board {
         let embedded = matches!(name, "history" | "readings" | "resetList");
 
         let top = self.grid_toolbar(&entity, &title, embedded, w, cx);
-        static FIGURES: LazyLock<FontFeatures> =
-            LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
         let mut out = col()
             .w_full()
             .min_w_0()
-            .font_features(FIGURES.clone())
-            .when(!embedded, |d| {
-                d.bg(surface(cx))
-                    .border_1()
-                    .border_color(edge(cx))
-                    .rounded_xl()
-                    .overflow_hidden()
-            })
+            .when(!embedded, |d| panel_frame(d, cx).overflow_hidden())
             .child(top);
         if selected {
             out = out.child(self.column_picker(name, spec, embedded, cx));
@@ -812,7 +857,12 @@ impl Board {
             + if n == 0 {
                 88.
             } else {
-                (n as f32) * row_height + 5.
+                (n as f32) * row_height
+                    + if entity.read(cx).delegate().overflows() {
+                        5.
+                    } else {
+                        0.
+                    }
             };
         // A full-height table leaves all vertical scrolling to the parent page.
         let fill = matches!(height, GridHeight::Fill);
@@ -826,7 +876,7 @@ impl Board {
             .min_h_0()
             .h(px(body_height))
             .overflow_hidden()
-            .when(embedded, |d| d.rounded_lg())
+            .when(embedded, |d| d.rounded(CARD_RADIUS))
             .when(!fill, |d| d.flex_shrink_0())
             .when(fill, |d| d.flex_initial());
         let table = DataTable::new(&entity)
@@ -846,10 +896,11 @@ impl Board {
                 return;
             };
             let grid = entity.read(cx).delegate();
-            if width < px(200.) || grid.viewport == width || grid.preferred.is_none() {
+            if width < px(200.) || grid.viewport == width {
                 return;
             }
             let table = entity.downgrade();
+            let owner = grid.owner.clone();
             cx.defer(move |cx| {
                 let _ = table.update(cx, |state, cx| {
                     if state.delegate_mut().fit_viewport(width) {
@@ -857,20 +908,14 @@ impl Board {
                         cx.notify();
                     }
                 });
+                // Re-evaluate toolbar labels and the scroll cue after layout.
+                let _ = owner.update(cx, |_, cx| cx.notify());
             });
         });
         out.when(fill, |d| d.flex_initial().min_h_0())
             .when(!fill, |d| d.flex_shrink_0())
             .child(body.child(table))
     }
-}
-
-// Only show a redundant text tooltip when a cell may have been elided.
-fn estimate_text(label: &str) -> f32 {
-    label
-        .chars()
-        .map(|ch| if ch.is_ascii() { 7.5 } else { 14. })
-        .sum()
 }
 
 // Fit a whole number of columns at the leading edge. The remaining ones

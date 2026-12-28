@@ -20,6 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub enum Feedback {
+    Copied(&'static str),
+    Saved(String),
+    Error {
+        source: Option<Slot>,
+        message: String,
+    },
+}
+
 pub struct Board {
     pub host: Desktop,
     pub quick: bool,
@@ -29,8 +38,9 @@ pub struct Board {
     pub tz: Tz,
     pub results: Results,
     pub tables: Tables,
-    pub notice: String,
-    pub error: String,
+    pub feedback: Option<Feedback>,
+    clear_feedback: Option<Task<()>>,
+    pub dismissed_scan: Option<Value>,
     pub dates: crate::dates::DateEditor,
     pub custom: bool,
     pub search: Entity<InputState>,
@@ -114,8 +124,9 @@ impl Board {
             results: Results::default(),
             tables: Tables::default(),
             custom: false,
-            notice: String::new(),
-            error: String::new(),
+            feedback: None,
+            clear_feedback: None,
+            dismissed_scan: None,
             search_text: String::new(),
             expanded: HashSet::new(),
             session: None,
@@ -231,6 +242,33 @@ impl Board {
         .detach();
         view
     }
+    pub fn feedback(&mut self, message: Feedback, cx: &mut Context<Self>) {
+        self.clear_feedback = if matches!(message, Feedback::Error { .. }) {
+            None
+        } else {
+            let delay = if matches!(message, Feedback::Copied(_)) {
+                1800
+            } else {
+                4000
+            };
+            Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let _ = weak.update(cx, |v, cx| {
+                    v.feedback = None;
+                    cx.notify();
+                });
+            }))
+        };
+        self.feedback = Some(message);
+        cx.notify();
+    }
+
+    pub fn error(&mut self, source: Option<Slot>, message: String, cx: &mut Context<Self>) {
+        self.feedback(Feedback::Error { source, message }, cx)
+    }
+
     pub fn save(&self) {
         if self.quick {
             return;
@@ -270,7 +308,7 @@ impl Board {
             "light" => Theme::change(ThemeMode::Light, Some(w), cx),
             _ => Theme::sync_system_appearance(Some(w), cx),
         }
-        crate::grid::apply_table_theme(cx);
+        crate::view::apply_report_theme(cx);
     }
     pub fn sync_external(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let prefs = self.host.prefs.borrow().clone();
@@ -305,7 +343,7 @@ impl Board {
         self.history_page = 0;
         self.cycle = None;
         self.custom = false;
-        self.error.clear();
+        self.feedback = None;
         for id in [
             Slot::Projects,
             Slot::Sessions,
@@ -326,8 +364,7 @@ impl Board {
         self.timeline.finish();
         self.hover = None;
         self.prefs.page = page;
-        self.error.clear();
-        self.notice.clear();
+        self.feedback = None;
         self.detail_only = false;
         self.columns = None;
         self.save();
@@ -422,7 +459,9 @@ impl Board {
                 }
                 match result {
                     Ok(updates) => view.timeline.append(updates),
-                    Err(e) => view.error = view.labels.backend(&e.to_string()),
+                    Err(e) => {
+                        view.error(Some(Slot::Usage), view.labels.backend(&e.to_string()), cx)
+                    }
                 }
                 cx.notify();
             });
@@ -471,6 +510,9 @@ impl Board {
                 Slot::Session => !self.changing_request_page(),
                 _ => false,
             };
+        if slot == Slot::Scan {
+            self.dismissed_scan = None;
+        }
         let ticket = self.results.start(slot);
         let service = self.host.service.clone();
         let when = Instant::now();
@@ -494,7 +536,7 @@ impl Board {
                             return;
                         }
                     }
-                    Err(e) => view.error = view.labels.backend(&e.to_string()),
+                    Err(e) => view.error(Some(slot), view.labels.backend(&e.to_string()), cx),
                 }
                 cx.notify();
             });
@@ -529,7 +571,7 @@ impl Board {
                 return;
             }
             Slot::Home => {
-                self.notice = self.t("logDirectorySaved");
+                self.feedback(Feedback::Saved(self.t("logDirectorySaved")), cx);
                 assign(
                     &self.home,
                     self.host.service.home().to_string_lossy().into(),
@@ -544,29 +586,33 @@ impl Board {
                 return;
             }
             Slot::Proxy => {
-                self.notice = self.t("proxySaved");
+                self.feedback(Feedback::Saved(self.t("proxySaved")), cx);
                 assign(&self.proxy, txt(&data["proxy_url"]).to_string(), w, cx);
                 return;
             }
             Slot::Override | Slot::Refresh => {
-                self.notice = self.t("saved");
+                self.feedback(Feedback::Saved(self.t("saved")), cx);
                 if slot == Slot::Override {
                     self.editing = None;
                 }
                 if let Some(failures) = data["failed_models"].as_object().filter(|v| !v.is_empty())
                 {
-                    self.error = failures
+                    let message = failures
                         .iter()
                         .map(|(k, v)| format!("{k} · {}", txt(v)))
                         .collect::<Vec<_>>()
                         .join("   ");
+                    self.error(Some(slot), message, cx);
                 }
                 self.host.send(Command::LocalChange);
                 self.load(w, cx);
                 return;
             }
             Slot::Export => {
-                self.notice = format!("{} · {}", self.t("saved"), txt(&data));
+                self.feedback(
+                    Feedback::Saved(format!("{} · {}", self.t("saved"), txt(&data))),
+                    cx,
+                );
                 return;
             }
             Slot::Scan => {

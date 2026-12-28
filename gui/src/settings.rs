@@ -1,7 +1,11 @@
 use crate::{Board, board::assign, desktop::Command, grid::*, locale::Labels, model::*, view::*};
 use chrono::Utc;
 use gpui_kit::{
-    component::{Disableable, input::Input},
+    component::{
+        Disableable, Icon, Sizable,
+        button::{ButtonCustomVariant, ButtonVariants},
+        input::Input,
+    },
     *,
 };
 use serde_json::Value;
@@ -33,7 +37,7 @@ impl Board {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => v.error = e.to_string(),
+                    Err(e) => v.error(None, e.to_string(), cx),
                 }
                 cx.notify()
             });
@@ -103,9 +107,10 @@ impl Board {
                             Ok(prices) => {
                                 v.start(Slot::Override, Job::Override(model, Some(prices)), w, cx)
                             }
-                            Err(e) => v.error = e.to_string(),
+                            Err(e) => v.error(None, format!("{} · {e}", v.t("invalidPrice")), cx),
                         }
                     })
+                    .with_size(component::Size::Medium)
                     .disabled(busy),
                 )
                 .child(
@@ -114,12 +119,14 @@ impl Board {
                             v.start(Slot::Override, Job::Override(m, None), w, cx)
                         }
                     })
+                    .with_size(component::Size::Medium)
                     .disabled(!custom || busy),
                 )
                 .child(
                     btn("cancel", self.t("cancel"), false, cx, |v, _, _| {
                         v.editing = None
                     })
+                    .with_size(component::Size::Medium)
                     .disabled(busy),
                 ),
         );
@@ -204,7 +211,7 @@ impl Board {
             .copied()
             .enumerate()
         {
-            tabs = tabs.child(btn(
+            tabs = tabs.child(option_btn(
                 k,
                 self.t(k),
                 self.settings_tab == i,
@@ -249,13 +256,18 @@ impl Board {
                     .child(
                         row()
                             .gap_2()
-                            .child(btn(
-                                "source",
-                                self.t("openaiOfficialPricing"),
-                                false,
-                                cx,
-                                move |_, _, cx| cx.open_url(&url),
-                            ))
+                            .child(
+                                btn(
+                                    "source",
+                                    self.t("openaiOfficialPricing")
+                                        .trim_end_matches(" ↗")
+                                        .to_owned(),
+                                    false,
+                                    cx,
+                                    move |_, _, cx| cx.open_url(&url),
+                                )
+                                .icon(Icon::default().path("report/arrow_up_right.svg")),
+                            )
                             .child(
                                 btn("refresh", self.t("refreshPrices"), true, cx, |v, w, cx| {
                                     v.start(Slot::Refresh, Job::Refresh, w, cx)
@@ -268,6 +280,13 @@ impl Board {
                 out = out.child(note(self.labels.backend(msg), cx));
             }
             if speed {
+                if !prices.is_null() && data["models"].as_object().is_none_or(|m| m.is_empty()) {
+                    return out.child(
+                        panel(cx)
+                            .child(title(self.t("speedMultipliers")))
+                            .child(note(self.t("emptyRates"), cx)),
+                    );
+                }
                 let spec = [
                     ("model", "model", 192.),
                     ("fast", "fastQuota", 182.),
@@ -301,14 +320,23 @@ impl Board {
         let busy = self.results.pending(Slot::Home)
             || self.results.pending(Slot::Scan)
             || self.results.pending(Slot::Account);
+        let directory = self.home.read(cx).value().to_string();
         let mut local = panel(cx).child(title(self.t("codexLogDirectory"))).child(
             row()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(&self.home).disabled(busy)))
+                .child(hint(
+                    "directory-path",
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(Input::new(&self.home).disabled(busy)),
+                    directory.clone(),
+                ))
                 .child(
                     btn("folder", self.t("chooseFolder"), false, cx, |v, w, cx| {
                         v.folder(w, cx)
                     })
+                    .with_size(component::Size::Medium)
                     .disabled(busy),
                 )
                 .child(
@@ -320,9 +348,29 @@ impl Board {
                             cx,
                         )
                     })
+                    .with_size(component::Size::Medium)
                     .disabled(busy),
                 ),
         );
+        // Keep the editable value intact. Show the distinguishing end
+        // separately if the beginning of a long path fills the input.
+        let buttons = [self.t("chooseFolder"), self.t("saveAndScan")]
+            .into_iter()
+            .map(|s| text_width(w, s, 14., FontWeight::MEDIUM))
+            .sum::<f32>();
+        if text_width(w, directory.clone(), 14., FontWeight::NORMAL)
+            > content_width(w) - buttons - 126.
+        {
+            let suffix = directory
+                .chars()
+                .rev()
+                .take(44)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>();
+            local = local.child(note(format!("…{suffix}"), cx));
+        }
         if self.get(Slot::Config)["exists"] == false {
             local = local.child(note(self.t("directoryNotFound"), cx));
         }
@@ -341,22 +389,25 @@ impl Board {
                                 cx,
                             )
                         })
+                        .with_size(component::Size::Medium)
                         .disabled(
                             self.results.pending(Slot::Proxy) || self.results.pending(Slot::Config),
                         ),
                     ),
             )
             .child(note(self.t("proxyAddressHint"), cx));
-        let mut languages = row()
-            .gap_2()
-            .child(div().w(px(170.)).child(title(self.t("interfaceLanguage"))));
+        let mut languages = row().gap(FORM_GAP).child(
+            div()
+                .w(FORM_LABEL)
+                .child(title(self.t("interfaceLanguage"))),
+        );
         for (lang, label) in [
             ("", self.t("auto")),
             ("zh", "中文".into()),
             ("en", "English".into()),
             ("ja", "日本語".into()),
         ] {
-            languages = languages.child(btn(
+            languages = languages.child(option_btn(
                 format!("language-{lang}"),
                 label,
                 self.prefs.lang == lang,
@@ -372,10 +423,10 @@ impl Board {
             ));
         }
         let mut themes = row()
-            .gap_2()
-            .child(div().w(px(170.)).child(title(self.t("appearance"))));
+            .gap(FORM_GAP)
+            .child(div().w(FORM_LABEL).child(title(self.t("appearance"))));
         for k in ["", "light", "dark"] {
-            themes = themes.child(btn(
+            themes = themes.child(option_btn(
                 format!("theme-{k}"),
                 self.t(if k.is_empty() { "auto" } else { k }),
                 self.prefs.theme == k,
@@ -388,18 +439,35 @@ impl Board {
                 },
             ));
         }
+        let danger = color(cx, 0xaf232d, 0xff9898);
+        let quit_style = ButtonCustomVariant::new(cx)
+            .hover(color(cx, 0xffeaed, 0x46242c))
+            .foreground(danger)
+            .active(color(cx, 0xffdce1, 0x592a34));
         let desktop = row()
             .gap_2()
-            .child(btn("quick", self.t("quick"), false, cx, |v, _, _| {
-                v.host.send(Command::Quick)
-            }))
+            .flex_wrap()
+            .child(
+                btn("quick", self.t("quick"), false, cx, |v, _, _| {
+                    v.host.send(Command::Quick)
+                })
+                .icon(Icon::default().path("report/data_bar_vertical.svg")),
+            )
             .child(div().flex_1())
-            .child(btn("restart", self.t("restart"), false, cx, |v, _, _| {
-                v.host.send(Command::Restart)
-            }))
-            .child(btn("quit", self.t("quit"), false, cx, |v, _, _| {
-                v.host.send(Command::Quit)
-            }));
+            .child(
+                btn("restart", self.t("restart"), false, cx, |v, _, _| {
+                    v.host.send(Command::Restart)
+                })
+                .icon(Icon::default().path("report/arrow_clockwise.svg")),
+            )
+            .child(div().h(px(16.)).w(px(1.)).bg(edge(cx)))
+            .child(
+                btn("quit", self.t("quit"), false, cx, |v, _, _| {
+                    v.host.send(Command::Quit)
+                })
+                .icon(Icon::default().path("report/power.svg"))
+                .custom(quit_style),
+            );
         out.child(
             scroller("settings")
                 .child(local)

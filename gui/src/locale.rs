@@ -49,6 +49,124 @@ impl Labels {
             .unwrap(),
         };
         for (k, zh, en, ja) in [
+            ("priceCurrent", "现价", "Current price", "現行価格"),
+            ("priceSaved", "快照价", "Saved price", "保存価格"),
+            ("navProjects", "项目用量", "Projects", "プロジェクト"),
+            ("navSessions", "会话用量", "Sessions", "セッション"),
+            ("shortPartial", "计价不全", "Partial", "一部未計算"),
+            (
+                "backResets",
+                "返回重置日期",
+                "Back to resets",
+                "リセット日に戻る",
+            ),
+            (
+                "backHistory",
+                "返回换算历史",
+                "Back to history",
+                "換算履歴に戻る",
+            ),
+            (
+                "pickSecondReset",
+                "已选 1 个时间，请再选一个",
+                "One time selected. Choose a second time.",
+                "もう一つの時刻を選択してください",
+            ),
+            (
+                "pickResets",
+                "选择两个重置时间，查看区间用量",
+                "Select two resets to see usage between them.",
+                "リセット時刻を2つ選ぶと期間の使用量を表示します",
+            ),
+            (
+                "fullUsd",
+                "整周期估算（USD）",
+                "Full cycle (USD)",
+                "周期全体の推定（USD）",
+            ),
+            (
+                "fullCredit",
+                "整周期估算（credit）",
+                "Full cycle (credit)",
+                "周期全体の推定（credit）",
+            ),
+            (
+                "panColumns",
+                "横向滚动查看更多列",
+                "Scroll sideways for more columns",
+                "横スクロールで他の列を表示",
+            ),
+            (
+                "resizePane",
+                "拖动或用左右键调整分栏，Home 恢复默认",
+                "Drag or use arrow keys to resize. Home resets the split.",
+                "ドラッグまたは左右キーで幅を調整。Home で元に戻す",
+            ),
+            (
+                "noMatches",
+                "没有符合搜索条件的会话",
+                "No matching sessions",
+                "一致するセッションはありません",
+            ),
+            ("clearSearch", "清除搜索", "Clear search", "検索をクリア"),
+            (
+                "moreTrends",
+                "滚动查看全部 {{count}} 条",
+                "Scroll to see all {{count}}",
+                "スクロールで全 {{count}} 件を表示",
+            ),
+            (
+                "expandSession",
+                "展开会话",
+                "Expand session",
+                "セッションを展開",
+            ),
+            (
+                "collapseSession",
+                "收起会话",
+                "Collapse session",
+                "セッションを折りたたむ",
+            ),
+            (
+                "uncachedShort",
+                "未缓存 {{n}}",
+                "Uncached {{n}}",
+                "未キャッシュ {{n}}",
+            ),
+            (
+                "reasoningShort",
+                "推理 {{n}}",
+                "Reasoning {{n}}",
+                "推論 {{n}}",
+            ),
+            ("tierShort", "档位覆盖", "Tier coverage", "ティア判明率"),
+            (
+                "emptyRates",
+                "暂无已保存的倍率。联网后可刷新价格。",
+                "No saved multipliers. Refresh prices when online.",
+                "保存済みの倍率はありません。オンラインで価格を更新してください。",
+            ),
+            ("sessionsShort", "会话排行", "Sessions", "セッション"),
+            ("projectsShort", "项目汇总", "Projects", "プロジェクト"),
+            ("outputShort", "估算速度", "Est. output/s", "推定出力速度"),
+            (
+                "dismissMessage",
+                "关闭提示",
+                "Dismiss message",
+                "通知を閉じる",
+            ),
+            (
+                "showAllDates",
+                "查看全部日期",
+                "Show all dates",
+                "全期間を表示",
+            ),
+            (
+                "invalidPrice",
+                "请填写大于或等于零的单价或倍率",
+                "Enter a non-negative price or multiplier",
+                "単価または倍率に 0 以上の数値を入力してください",
+            ),
             ("auto", "跟随系统", "System", "システム"),
             ("appearance", "外观", "Appearance", "外観"),
             ("light", "浅色", "Light", "ライト"),
@@ -223,6 +341,9 @@ impl Labels {
             );
         }
         out
+    }
+    pub fn japanese(&self) -> bool {
+        self.lang == "ja"
     }
     pub fn activate(&self) {
         gpui_kit::component::set_locale(match self.lang.as_str() {

@@ -29,7 +29,7 @@ fn caption(text: impl Into<SharedString>, cx: &App) -> Div {
 fn glyph(path: &'static str, color: Hsla) -> Svg {
     svg()
         .path(path)
-        .size(px(15.))
+        .size(px(16.))
         .flex_shrink_0()
         .text_color(color)
 }
@@ -41,7 +41,7 @@ impl Board {
         row()
             .h(px(60.))
             .px(px(16.))
-            .gap(px(10.))
+            .gap(PANEL_GAP)
             .flex_shrink_0()
             .child(app_mark())
             .child(
@@ -74,7 +74,7 @@ impl Board {
                 Button::new("close-today")
                     .ghost()
                     .small()
-                    .icon(Icon::default().path("icons/x.svg"))
+                    .icon(Icon::default().path("report/dismiss.svg"))
                     .accessibility_label(close.clone())
                     .tooltip(close)
                     .on_click(|_, w, _| w.remove_window()),
@@ -88,14 +88,14 @@ impl Board {
             .w_full()
             .flex_shrink_0()
             .h(px(55.))
-            .px(px(13.))
+            .px(PANEL_INSET)
             .gap_2()
             .border_t_1()
             .border_color(tint(cx, 0xe4eaf2, 0x303945))
             .child(
                 self.scan_button(cx)
                     .ghost()
-                    .icon(Icon::default().path("icons/scan-line.svg")),
+                    .icon(Icon::default().path("report/scan.svg")),
             )
             .child(div().flex_1())
             .child(
@@ -104,7 +104,7 @@ impl Board {
                     .h(px(32.))
                     .px(px(11.))
                     .gap(px(7.))
-                    .rounded(px(7.))
+                    .rounded(CONTROL_RADIUS)
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label(open.clone())
@@ -116,7 +116,7 @@ impl Board {
                     .focus_visible(move |s| s.border_1().border_color(blue))
                     .hover(move |s| s.bg(blue.opacity(0.19)))
                     .child(open)
-                    .child(glyph("icons/arrow-up-right.svg", blue))
+                    .child(glyph("report/arrow_up_right.svg", blue))
                     .on_click(cx.listener(|v, _, w, _| v.open_main(w)))
                     .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                         if matches!(e.keystroke.key.as_str(), "enter" | "space") {
@@ -211,7 +211,7 @@ impl Board {
                         } else {
                             format!("{:02}", (cutoff.hour() + offset) % 24)
                         };
-                        caption(label, cx).text_size(px(11.))
+                        caption(label, cx).text_size(px(12.))
                     })),
             )
     }
@@ -235,11 +235,7 @@ impl Board {
         } else {
             price_label(total, "api_usd_known", &self.t("unknown"))
         };
-        let price_color = if unpriced {
-            tint(cx, 0xa3540a, 0xf1bc70)
-        } else {
-            accent(cx)
-        };
+        let price_color = if unpriced { warning(cx) } else { accent(cx) };
         let calls = self.labels.fill("todayCalls", &[("count", value("calls"))]);
         let top = row()
             .items_end()
@@ -254,7 +250,7 @@ impl Board {
                         |d| {
                             d.child(
                                 caption(calls, cx)
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .bg(subtle(cx))
                                     .text_color(accent(cx))
                                     .px(px(6.))
@@ -274,13 +270,23 @@ impl Board {
                 col()
                     .items_end()
                     .gap(px(2.))
-                    .child(caption(self.t("tableAmount"), cx))
+                    .child(
+                        caption(
+                            self.t(if partial {
+                                "shortPartial"
+                            } else {
+                                "tableAmount"
+                            }),
+                            cx,
+                        )
+                        .when(partial, |d| d.text_color(warning(cx))),
+                    )
                     .child(hint(
                         "today-price",
                         row()
                             .gap_1()
                             .when(partial, |r| {
-                                r.child(glyph("icons/circle-alert.svg", price_color))
+                                r.child(glyph("report/error_circle.svg", price_color))
                             })
                             .line_height(px(31.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -324,21 +330,21 @@ impl Board {
             .child(metric(
                 "input_tokens",
                 "input",
-                "icons/arrow-down-left.svg",
+                "report/arrow_down_left.svg",
                 accent(cx),
             ))
             .child(div().w(px(1.)).h(px(29.)).bg(tint(cx, 0xdfe6ef, 0x354050)))
             .child(metric(
                 "output_tokens",
                 "output",
-                "icons/arrow-up-right.svg",
-                tint(cx, 0x098678, 0x54cbb5),
+                "report/arrow_up_right.svg",
+                color(cx, 0x7754b2, 0xc4adff),
             ));
         col()
             .flex_shrink_0()
-            .p(px(15.))
-            .gap(px(10.))
-            .rounded_xl()
+            .p(PANEL_INSET)
+            .gap(PANEL_GAP)
+            .rounded(CARD_RADIUS)
             .bg(tint(cx, 0xf5f8fe, 0x1c2533))
             .border_1()
             .border_color(tint(cx, 0xe2eaf8, 0x303d52))
@@ -350,17 +356,12 @@ impl Board {
     pub fn quick_panel(&self, cx: &mut Context<Self>) -> Div {
         let header = self.today_header(cx);
         let body = scroller("quick")
-            .px(px(14.))
-            .gap(px(14.))
+            .px(PANEL_INSET)
+            .gap(PANEL_GAP)
             .pb(px(12.))
             .child(self.today_usage(cx))
-            .child(
-                div()
-                    .px(px(4.))
-                    .flex_shrink_0()
-                    .child(self.account_view(cx)),
-            )
-            .child(self.banner(cx));
+            .child(div().flex_shrink_0().child(self.account_view(cx)))
+            .children(self.banner(cx));
         col()
             .size_full()
             .overflow_hidden()

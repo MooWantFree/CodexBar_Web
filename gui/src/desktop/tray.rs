@@ -17,10 +17,10 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent, dpi::PhysicalPosit
 mod popup;
 
 const ACTIONS: [(&str, &str, Command); 4] = [
-    ("quick", "icons/chart-column.svg", Command::Quick),
-    ("open", "icons/app-window.svg", Command::Open),
-    ("restart", "icons/rotate-cw.svg", Command::Restart),
-    ("quit", "icons/power.svg", Command::Quit),
+    ("quick", "report/data_bar_vertical.svg", Command::Quick),
+    ("open", "report/window.svg", Command::Open),
+    ("restart", "report/arrow_clockwise.svg", Command::Restart),
+    ("quit", "report/power.svg", Command::Quit),
 ];
 
 fn icon() -> Result<Icon> {
@@ -221,13 +221,16 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::{ACTIONS, Labels, SvgRenderer, menu_icon};
-    use gpui_kit::assets::AllAssets;
+    use crate::icons::ReportAssets;
 
     #[test]
     fn all_actions_have_native_icons_and_localized_names() {
-        let renderer = SvgRenderer::new(std::sync::Arc::new(AllAssets));
+        let renderer = SvgRenderer::new(std::sync::Arc::new(ReportAssets));
         for (label, icon, _) in ACTIONS {
-            assert!(menu_icon(&AllAssets, &renderer, icon).is_some(), "{icon}");
+            assert!(
+                menu_icon(&ReportAssets, &renderer, icon).is_some(),
+                "{icon}"
+            );
             for lang in ["zh", "en", "ja"] {
                 assert_ne!(Labels::new(lang).get(label), label);
             }

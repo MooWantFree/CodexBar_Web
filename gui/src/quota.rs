@@ -7,7 +7,9 @@ use gpui_kit::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const FULL_ESTIMATE: Spec = ("full", "fullQuotaEstimate", 154.);
+fn estimate_label(credit: bool) -> &'static str {
+    if credit { "fullCredit" } else { "fullUsd" }
+}
 
 fn full_estimate(row: &Value, credit: bool) -> Cell {
     let n = if credit {
@@ -60,7 +62,7 @@ impl Board {
                         .px_2()
                         .py(px(2.))
                         .text_color(accent(cx))
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(account),
                 );
@@ -68,7 +70,7 @@ impl Board {
             col().gap_2().child(
                 heading
                     .child(div().flex_1())
-                    .child(refresh(cx).icon(Icon::default().path("icons/refresh-cw.svg"))),
+                    .child(refresh(cx).icon(Icon::default().path("report/arrow_sync.svg"))),
             )
         } else {
             col().gap_2().p_2().child(title(account))
@@ -108,7 +110,7 @@ impl Board {
             for (i, item) in rows(q, "windows").iter().enumerate() {
                 let left = &item["remaining_percent"];
                 let color = if num(left) <= 20. {
-                    rgb(0xdf8042).into()
+                    warning(cx)
                 } else {
                     accent(cx)
                 };
@@ -170,20 +172,26 @@ impl Board {
                     stamp(&r["expires_at"])
                         .is_some_and(|at| at > now && at <= now + Duration::hours(72))
                 });
-                body = body.child(btn(
-                    "cards",
-                    format!(
-                        "{}  {} ▾",
-                        self.t("resetCards"),
-                        n.map_or("?".into(), |n| n.to_string())
-                    ),
-                    self.show_cards,
-                    cx,
-                    |v, _, _| v.show_cards = !v.show_cards,
-                ));
+                body = body.child(
+                    option_btn(
+                        "cards",
+                        format!(
+                            "{}  {}",
+                            self.t("resetCards"),
+                            n.map_or("?".into(), |n| n.to_string())
+                        ),
+                        self.show_cards,
+                        cx,
+                        |v, _, _| v.show_cards = !v.show_cards,
+                    )
+                    .icon(Icon::default().path(if self.show_cards {
+                        "report/chevron_down.svg"
+                    } else {
+                        "report/chevron_right.svg"
+                    })),
+                );
                 if soon {
-                    body =
-                        body.child(note(self.t("resetExpiringSoon"), cx).text_color(rgb(0xd87932)))
+                    body = body.child(note(self.t("resetExpiringSoon"), cx).text_color(warning(cx)))
                 }
                 if self.show_cards {
                     for c in cards {
@@ -280,12 +288,12 @@ impl Board {
         if let Some(time) = self.selected_reset {
             let time = time.with_timezone(&self.tz).format("%F %T").to_string();
             toolbar = toolbar
-                .child(hint(
-                    "selected-reset",
-                    note(format!("{time}  ·  {}", self.tz), cx).text_color(accent(cx)),
-                    self.labels
-                        .fill("selectedChooseAnotherTime", &[("time", time)]),
-                ))
+                .child(
+                    col()
+                        .gap_1()
+                        .child(note(self.t("pickSecondReset"), cx).text_color(accent(cx)))
+                        .child(note(format!("{time}  ·  {}", self.tz), cx)),
+                )
                 .child(btn(
                     "cancel",
                     self.t("cancelSelection"),
@@ -294,9 +302,16 @@ impl Board {
                     |v, _, _| v.selected_reset = None,
                 ));
         } else {
+            let mut context = col().gap_1();
+            if !self.timeline.reset_times.is_empty() {
+                context = context.child(note(self.t("pickResets"), cx).text_color(accent(cx)));
+            }
             toolbar = toolbar.child(hint(
                 "reset-scope",
-                note(format!("{}  ·  {}", self.context_label(), self.tz), cx),
+                context.child(note(
+                    format!("{}  ·  {}", self.context_label(), self.tz),
+                    cx,
+                )),
                 format!(
                     "{}\n{}",
                     self.labels
@@ -524,7 +539,7 @@ impl Board {
         spec.extend([
             ("fetched_at", "readTime", if detail { 206. } else { 176. }),
             ("used_percent", "usedQuota", 132.),
-            FULL_ESTIMATE,
+            ("full", estimate_label(credit), 184.),
         ]);
         if !detail {
             spec.push(("n", "snapshots", 100.));
@@ -616,7 +631,7 @@ impl Board {
         let mut controls = row().gap_2().flex_wrap();
         for (key, show) in [("unitUsd", false), ("unitCredit", true)] {
             controls = controls.child(
-                btn(key, self.t(key), credit == show, cx, move |v, w, cx| {
+                option_btn(key, self.t(key), credit == show, cx, move |v, w, cx| {
                     v.prefs.credit = show;
                     for s in [Slot::Value, Slot::History, Slot::Readings] {
                         v.results.invalidate(s);
@@ -636,7 +651,7 @@ impl Board {
         if !credit {
             controls = controls.child(self.price_toggle(cx));
         } else {
-            controls = controls.child(btn(
+            controls = controls.child(option_btn(
                 "weights",
                 self.t("creditWeights"),
                 self.show_weights,
@@ -667,7 +682,7 @@ impl Board {
                     .child(title(self.t("cycleReadingDetails")))
                     .child(btn(
                         "closeDetail",
-                        self.t("hideDetails"),
+                        self.t("backHistory"),
                         false,
                         cx,
                         |v, _, _| {
@@ -741,26 +756,35 @@ impl Board {
                         )),
                 );
                 let estimate = full_estimate(r, credit);
+                let explanation = self.estimation_note(r);
+                let unavailable = estimate.value.is_none();
                 let metrics = row()
+                    .items_start()
                     .gap_3()
                     .child(metric(
                         note(self.t("usedQuota"), cx),
                         percent(&r["used_percent"]),
                         cx.theme().foreground,
                         String::new(),
+                        22.,
                         cx,
                     ))
                     .child(hint(
                         ("quota-estimate", i),
                         metric(
-                            note(self.t(FULL_ESTIMATE.1), cx).text_color(accent(cx)),
+                            note(self.t(estimate_label(credit)), cx).text_color(accent(cx)),
                             estimate.text,
                             if estimate.value.is_some() {
                                 accent(cx)
                             } else {
                                 cx.theme().muted_foreground
                             },
-                            String::new(),
+                            if unavailable {
+                                explanation.clone()
+                            } else {
+                                String::new()
+                            },
+                            22.,
                             cx,
                         ),
                         self.t(formula),
@@ -769,7 +793,11 @@ impl Board {
                 let summary = [
                     format!("{} {}", count(&total["calls"]), self.t("calls")),
                     format!("{} Token", count(&total["total_tokens"])),
-                    self.estimation_note(r),
+                    if unavailable {
+                        String::new()
+                    } else {
+                        explanation
+                    },
                 ];
                 item = item.child(metrics).child(note(
                     summary

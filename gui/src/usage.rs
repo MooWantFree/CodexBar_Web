@@ -1,7 +1,7 @@
 use crate::{Board, grid::*, locale::Labels, model::*, view::*};
 use codex_report::range::Range;
 use gpui_kit::{
-    component::{ActiveTheme, Disableable, input::Input},
+    component::{ActiveTheme, input::Input, tooltip::Tooltip},
     prelude::FluentBuilder,
     *,
 };
@@ -114,6 +114,44 @@ fn cost_cell(row: &Value, labels: &Labels) -> Cell {
         .number(known)
         .cost_detail(fee, partial.then(|| labels.get("partialCost")))
         .note(notes.join("\n"))
+}
+
+// Wide rows have a label, two 16px gaps and two equal metric columns.
+// Keep at least 64px for *both* tracks, after the value and its gap.
+const TRACK_MIN: f32 = 64.;
+const AMOUNT_WIDTH: f32 = 128.;
+const SPLITTER: f32 = 12.;
+
+#[derive(Clone, Copy)]
+struct TrendLayout {
+    label: f32,
+    stacked: bool,
+}
+impl TrendLayout {
+    fn new(width: f32, projects: bool, hourly: bool) -> Self {
+        let label = if projects {
+            140.
+        } else if hourly {
+            116.
+        } else {
+            95.
+        };
+        let inner = width - 2. * (f32::from(PANEL_INSET) + 1.);
+        let track = (inner - label - 2. * f32::from(PANEL_INSET)) * 0.5 - AMOUNT_WIDTH - 4.;
+        Self {
+            label,
+            stacked: track < TRACK_MIN,
+        }
+    }
+}
+
+fn master_width(available: f32, split: f32) -> f32 {
+    let preferred = if split > 0. {
+        split
+    } else {
+        ((available - 20.) * 0.39).max(320.)
+    };
+    preferred.clamp(294., (available - SPLITTER - 373.).max(294.))
 }
 
 fn palette(key: &str) -> Hsla {
@@ -337,55 +375,58 @@ impl Board {
         }
         out
     }
-    fn kpis(&self, total: &Value, cx: &App) -> Div {
+    fn kpis(&self, total: &Value, w: &Window, cx: &App) -> Div {
         let n = num(&total["input_tokens"]);
         let rate = if n > 0. {
             num(&total["cached_input_tokens"]) / n * 100.
         } else {
             0.
         };
-        let mut strip = row()
-            .gap_4()
+        let mut strip = panel_frame(row(), cx)
+            .items_start()
+            .gap(PANEL_INSET)
             .flex_shrink_0()
             .w_full()
-            .p_4()
-            .bg(cx.theme().background)
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border);
-        for (i, (label, key, color, sub)) in [
+            .p(PANEL_INSET);
+        let unpriced = num(&total["unknown_price_calls"]) > 0.;
+        let partial = unpriced && !missing(total, COST.0);
+        let metrics = [
             (
                 "totalInput",
                 "input_tokens",
                 accent(cx),
                 self.labels.fill(
-                    "usage:uncachedInput",
-                    &[("count", short(&total["uncached_input_tokens"]))],
+                    "uncachedShort",
+                    &[("n", short(&total["uncached_input_tokens"]))],
                 ),
             ),
             (
                 "usage:cachedInput",
                 "cached_input_tokens",
-                rgb(0x19a090).into(),
+                color(cx, 0x087457, 0x68dfbe),
                 self.labels
                     .fill("ofInput", &[("percent", format!("{rate:.1}"))]),
             ),
             (
                 "totalOutput",
                 "output_tokens",
-                rgb(0x9877dd).into(),
+                color(cx, 0x7754b2, 0xc4adff),
                 self.labels.fill(
-                    "includingReasoning",
-                    &[("count", short(&total["reasoning_output_tokens"]))],
+                    "reasoningShort",
+                    &[("n", short(&total["reasoning_output_tokens"]))],
                 ),
             ),
             (
-                "apiEquivalentCost",
+                "tableAmount",
                 "api_usd_known",
-                rgb(0xd48a28).into(),
+                if unpriced { warning(cx) } else { accent(cx) },
                 format!(
                     "{}  {}",
-                    self.t("priceCoverage"),
+                    self.t(if partial {
+                        "shortPartial"
+                    } else {
+                        "priceCoverage"
+                    }),
                     percent(&total["price_coverage_percent"])
                 ),
             ),
@@ -395,19 +436,31 @@ impl Board {
                 cx.theme().foreground,
                 format!(
                     "{}  {}",
-                    self.t("tierCoverage"),
+                    self.t("tierShort"),
                     percent(&total["tier_coverage_percent"])
                 ),
             ),
         ]
-        .into_iter()
-        .enumerate()
-        {
-            let value = if key == "api_usd_known" {
+        .map(|(label, key, color, sub)| {
+            let value = if key == COST.0 {
                 price_label(total, key, &self.t("unknown"))
             } else {
                 short(&total[key])
             };
+            (label, key, color, sub, value)
+        });
+        // Keep all five figures at the same size, including long USD values.
+        let inner = content_width(w) - 2. - (metrics.len() + 1) as f32 * f32::from(PANEL_INSET);
+        let slot = inner / metrics.len() as f32;
+        let size = [22., 20., 18., 16.]
+            .into_iter()
+            .find(|&size| {
+                metrics
+                    .iter()
+                    .all(|m| text_width(w, m.4.clone(), size, FontWeight::SEMIBOLD) <= slot)
+            })
+            .unwrap_or(14.);
+        for (i, (label, key, color, sub, value)) in metrics.into_iter().enumerate() {
             let extra = if key == "fast_calls" {
                 format!("{} Token", count(&total["fast_tokens"]))
             } else if key == "api_usd_known" {
@@ -415,15 +468,39 @@ impl Board {
             } else {
                 count(&total[key])
             };
+            let pricing = key == COST.0;
+            let name = if pricing && unpriced {
+                row()
+                    .gap_1()
+                    .child(
+                        svg()
+                            .path("report/error_circle.svg")
+                            .size(px(16.))
+                            .text_color(warning(cx)),
+                    )
+                    .child(note(self.t(label), cx).text_color(warning(cx)))
+            } else {
+                note(self.t(label), cx)
+            };
+            let tip = if pricing {
+                format!(
+                    "{}\n{extra}\n{} {}",
+                    self.t("apiEquivalentCost"),
+                    self.t("priceCoverage"),
+                    percent(&total["price_coverage_percent"])
+                )
+            } else {
+                format!("{extra}\n{sub}")
+            };
             strip = strip.child(hint(
                 ("kpi", i),
-                metric(note(self.t(label), cx), value, color, sub.clone(), cx),
-                format!("{extra}\n{sub}"),
+                metric(name, value, color, sub, size, cx),
+                tip,
             ));
         }
         strip
     }
-    fn trends(&self, slot: Slot, cx: &mut Context<Self>) -> Div {
+    fn trends(&self, slot: Slot, width: f32, cx: &mut Context<Self>) -> Div {
         let projects = slot == Slot::Projects;
         let report = self.get(slot);
         let key = if projects {
@@ -434,14 +511,27 @@ impl Board {
         let items = rows(report, key);
         let keys = ["total_tokens", "api_usd_known"];
         let peaks = keys.map(|k| items.iter().map(|r| num(&r[k])).fold(0.000001, f64::max));
-        let mut top = row()
-            .gap_4()
-            .child(div().w(px(if projects { 140. } else { 95. })));
-        for k in ["totalToken", "apiEquivalentCost"] {
-            top = top.child(div().flex_1().child(title(self.t(k))));
-        }
+        let layout = TrendLayout::new(width, projects, self.prefs.range.hourly);
+        let stacked = layout.stacked;
+        let (height, visible) = if stacked { (76., 4) } else { (28., 9) };
+        let top = if stacked {
+            row()
+                .gap_2()
+                .child(title(self.t(if projects { "project" } else { "date" })))
+                .child(note(
+                    format!("{}  ·  {}", self.t("totalToken"), self.t("tableAmount")),
+                    cx,
+                ))
+        } else {
+            row()
+                .gap(PANEL_INSET)
+                .child(div().w(px(layout.label)))
+                .children(
+                    ["totalToken", "tableAmount"].map(|k| div().flex_1().child(title(self.t(k)))),
+                )
+        };
         let chart = uniform_list(
-            format!("trend-{slot:?}-{key}"),
+            format!("trend-{slot:?}-{key}-{stacked}"),
             items.len(),
             cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
                 let items = rows(view.get(slot), key);
@@ -458,23 +548,28 @@ impl Board {
                         } else {
                             v["label"].as_str().unwrap_or_else(|| txt(&v["key"])).into()
                         };
-                        let mut line = row()
-                            .id(("trend", i))
-                            .w_full()
-                            .h(px(28.))
-                            .gap_4()
-                            .text_size(px(12.))
-                            .rounded_md()
-                            .hover({
-                                let color = subtle(cx);
-                                move |s| s.bg(color)
-                            })
-                            .child(
-                                div()
-                                    .w(px(if projects { 140. } else { 95. }))
-                                    .truncate()
-                                    .child(date),
-                            );
+                        let label = div().truncate().child(date.clone());
+                        let mut line = if stacked {
+                            col().gap_1().py_1()
+                        } else {
+                            row().gap(PANEL_INSET)
+                        }
+                        .id(("trend", i))
+                        .w_full()
+                        .h(px(height))
+                        .text_size(px(12.))
+                        .rounded(CONTROL_RADIUS)
+                        .hover({
+                            let color = subtle(cx);
+                            move |s| s.bg(color)
+                        })
+                        .child(hint(
+                            "trend-label",
+                            label
+                                .when(!stacked, |d| d.w(px(layout.label)).flex_shrink_0())
+                                .when(stacked, |d| d.w_full().font_weight(FontWeight::SEMIBOLD)),
+                            date,
+                        ));
                         if projects {
                             let k = txt(&v["key"]).to_owned();
                             if view.project.as_ref() == Some(&k) {
@@ -492,7 +587,7 @@ impl Board {
                                 .h(px(10.))
                                 .rounded_sm()
                                 .overflow_hidden()
-                                .bg(bg(cx));
+                                .bg(color(cx, 0xecf0f6, 0x2a3443));
                             for (j, m) in rows(v, "models").iter().enumerate() {
                                 if num(&m[key]) <= 0. {
                                     continue;
@@ -534,16 +629,42 @@ impl Board {
                             } else {
                                 amount.clone()
                             };
+                            let partial = metric == 1 && num(&v["unknown_price_calls"]) > 0.;
+                            let value_width = if metric == 0 && !stacked {
+                                66.
+                            } else {
+                                AMOUNT_WIDTH
+                            };
                             line = line.child(
-                                row().gap_1().flex_1().min_w_0().child(bar).child(hint(
-                                    ("total", metric),
-                                    div()
-                                        .w(px(if metric == 0 { 66. } else { 128. }))
-                                        .text_right()
-                                        .truncate()
-                                        .child(amount),
-                                    tip,
-                                )),
+                                row()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(stacked, |d| {
+                                        d.w_full().child(
+                                            note(if metric == 0 { "Token" } else { "USD" }, cx)
+                                                .w(px(42.)),
+                                        )
+                                    })
+                                    .child(bar)
+                                    .child(hint(
+                                        ("total", metric),
+                                        row()
+                                            .w(px(value_width))
+                                            .flex_shrink_0()
+                                            .justify_end()
+                                            .gap_1()
+                                            .when(partial, |d| {
+                                                d.text_color(warning(cx)).child(
+                                                    svg()
+                                                        .path("report/error_circle.svg")
+                                                        .size(px(14.))
+                                                        .text_color(warning(cx)),
+                                                )
+                                            })
+                                            .child(div().truncate().child(amount)),
+                                        tip,
+                                    )),
                             );
                         }
                         Some(line)
@@ -556,7 +677,20 @@ impl Board {
         if items.is_empty() {
             return chart_box.child(note(self.t("noRecordsInThisDateRange"), cx));
         }
-        chart_box = chart_box.child(div().h(px((items.len().min(9) * 28) as f32)).child(chart));
+        chart_box = chart_box.child(
+            div()
+                .h(px(items.len().min(visible) as f32 * height))
+                .child(chart),
+        );
+        if items.len() > visible {
+            chart_box = chart_box.child(note(
+                self.labels.fill(
+                    "moreTrends",
+                    &[("count", count(&(items.len() as u64).into()))],
+                ),
+                cx,
+            ));
+        }
         let mut legend = row().flex_wrap().gap_3();
         for m in rows(report, "models") {
             legend = legend.child(
@@ -568,10 +702,32 @@ impl Board {
         }
         chart_box.child(legend)
     }
+    fn no_usage(&self, cx: &mut Context<Self>) -> Div {
+        let all = self.prefs.range.days == Some(0);
+        panel(cx)
+            .child(title(self.t("noRecordsInThisDateRange")))
+            .child(
+                row()
+                    .gap_2()
+                    .when(!all, |d| {
+                        d.child(btn(
+                            "empty-all",
+                            self.t("showAllDates"),
+                            false,
+                            cx,
+                            |v, w, cx| v.shortcut(0, w, cx),
+                        ))
+                    })
+                    .child(div().id("empty-scan").child(self.scan_button(cx))),
+            )
+    }
     pub fn overview(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let data = self.get(Slot::Summary);
         if data.is_null() {
             return self.loading(Slot::Summary, cx);
+        }
+        if num(&data["total"]["calls"]) == 0. {
+            return self.no_usage(cx);
         }
         let models = rows(data, "models_by_tier");
         let table = self.grid(
@@ -584,8 +740,8 @@ impl Board {
         );
         col().flex_1().min_h_0().child(
             scroller("overview")
-                .child(self.kpis(&data["total"], cx))
-                .child(self.trends(Slot::Summary, cx))
+                .child(self.kpis(&data["total"], w, cx))
+                .child(self.trends(Slot::Summary, content_width(w), cx))
                 .child(table),
         )
     }
@@ -597,7 +753,7 @@ impl Board {
         let (name, data) = match csv {
             Ok(v) => v,
             Err(e) => {
-                self.error = e.to_string();
+                self.error(None, e.to_string(), cx);
                 return;
             }
         };
@@ -607,7 +763,7 @@ impl Board {
             let _ = weak.update_in(cx, |v, w, cx| match output {
                 Ok(Some(path)) => v.start(Slot::Export, Job::Export(path, data), w, cx),
                 Err(e) => {
-                    v.error = e.to_string();
+                    v.error(None, e.to_string(), cx);
                     cx.notify();
                 }
                 _ => {}
@@ -618,6 +774,12 @@ impl Board {
     pub fn ledger(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let hourly = self.prefs.range.hourly;
         let items = rows(self.get(Slot::Summary), self.prefs.range.grain());
+        if self.get(Slot::Summary).is_null() {
+            return self.loading(Slot::Summary, cx);
+        }
+        if items.is_empty() {
+            return self.no_usage(cx);
+        }
         self.grid(
             "ledger",
             self.t(if hourly {
@@ -656,11 +818,43 @@ impl Board {
         if self.get(master).is_null() {
             return self.loading(master, cx);
         }
-        let max_width = f32::from(w.bounds().size.width) - 245.;
-        let width = if self.prefs.split > 0. {
-            self.prefs.split.clamp(294., (max_width - 385.).max(294.))
+        let items = rows(
+            self.get(master),
+            if sessions { "sessions" } else { "projects" },
+        );
+        if items.is_empty() {
+            return self.no_usage(cx);
+        }
+        if sessions
+            && !self.search_text.is_empty()
+            && !items.iter().any(|r| self.session_matches(r))
+        {
+            return panel(cx)
+                .child(
+                    row()
+                        .gap_2()
+                        .child(note(self.t("search"), cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.search).cleanable(true)),
+                        )
+                        .child(btn(
+                            "clear-search",
+                            self.t("clearSearch"),
+                            false,
+                            cx,
+                            |v, w, cx| crate::board::assign(&v.search, String::new(), w, cx),
+                        )),
+                )
+                .child(title(self.t("noMatches")));
+        }
+        let available = content_width(w);
+        let width = master_width(available, self.prefs.split);
+        let detail_width = if self.detail_only {
+            available
         } else {
-            (max_width * 0.39).max(320.)
+            available - width - SPLITTER
         };
         let mut left = col().w(px(width)).h_full().min_w_0().gap_3();
         if sessions {
@@ -681,7 +875,6 @@ impl Board {
                     cx,
                 ));
         } else {
-            let items = rows(self.get(master), "projects");
             left = left.child(self.grid(
                 "projects",
                 self.t("projectSummary"),
@@ -716,6 +909,7 @@ impl Board {
             txt(&item["path"]).into()
         };
         let header = row()
+            .flex_shrink_0()
             .gap_2()
             .justify_between()
             .child(hint(
@@ -744,31 +938,57 @@ impl Board {
             body = body.child(self.loading(slot, cx));
         } else {
             let t = &data["total"];
-            body=body.child(note(format!("{caption}   ·   {} {}   ·   {} Token   ·   {}   ·   Fast {}   ·   {} {}   ·   {} {}",count(&t["calls"]),self.t("calls"),count(&t["total_tokens"]),price_label(t,"api_usd_known",&self.t("unknown")),price_label(t,"fast_surcharge_usd",&self.t("unknown")),self.t("priceCoverage"),percent(&t["price_coverage_percent"]),self.t("tierCoverage"),percent(&t["tier_coverage_percent"])),cx))
-                .child(self.trends(slot,cx));
-            if sessions {
-                let pages = (num(&data["request_count"]) as usize).div_ceil(50);
-                let page = self.request_page;
-                let changing_page = self.results.pending(slot) && self.changing_request_page();
-                let pager = row()
-                    .gap_2()
-                    .justify_end()
+            let partial = num(&t["unknown_price_calls"]) > 0. && !missing(t, COST.0);
+            let mut summary =
+                row()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(note(
+                        format!("{} {}", count(&t["calls"]), self.t("calls")),
+                        cx,
+                    ))
+                    .child(note(format!("{} Token", count(&t["total_tokens"])), cx))
                     .child(
-                        btn("back", self.t("previous"), false, cx, |v, w, cx| {
-                            v.request_page = v.request_page.saturating_sub(1);
-                            v.load_detail(w, cx)
-                        })
-                        .disabled(page == 0 || changing_page),
+                        note(price_label(t, COST.0, &self.t("unknown")), cx)
+                            .text_color(if partial { warning(cx) } else { accent(cx) }),
                     )
-                    .child(note(format!("{} / {}", page + 1, pages.max(1)), cx))
-                    .child(
-                        btn("next", self.t("next"), false, cx, |v, w, cx| {
-                            v.request_page += 1;
-                            v.load_detail(w, cx)
-                        })
-                        .disabled(page + 1 >= pages || changing_page),
-                    );
-                body = body.child(pager).child(self.grid(
+                    .child(note(
+                        format!(
+                            "Fast {}",
+                            price_label(t, "fast_surcharge_usd", &self.t("unknown"))
+                        ),
+                        cx,
+                    ));
+            if partial {
+                summary = summary.child(note(self.t("shortPartial"), cx).text_color(warning(cx)));
+            }
+            for (label, key) in [
+                ("priceCoverage", "price_coverage_percent"),
+                ("tierCoverage", "tier_coverage_percent"),
+            ] {
+                summary =
+                    summary.child(note(format!("{} {}", self.t(label), percent(&t[key])), cx));
+            }
+            let summary = col()
+                .flex_shrink_0()
+                .gap_1()
+                .when(!caption.is_empty(), |d| {
+                    d.child(hint(
+                        "detail-caption",
+                        note(caption.clone(), cx)
+                            .truncate()
+                            .w_full()
+                            .flex_shrink_0(),
+                        caption,
+                    ))
+                })
+                .child(summary);
+            body = body
+                .child(summary)
+                .child(self.trends(slot, detail_width, cx));
+            if sessions {
+                body = body.child(self.grid(
                     "requests",
                     self.t("sessionDetail"),
                     REQUESTS,
@@ -796,22 +1016,59 @@ impl Board {
                         w,
                         cx,
                     ))
-                    .child(self.trends(Slot::Projects, cx));
+                    .child(self.trends(Slot::Projects, detail_width, cx));
             }
         }
         right = right.child(body);
-        let split = div()
+        let focus = accent(cx);
+        let tip = self.t("resizePane");
+        let split = row()
             .id("splitter")
             .cursor_col_resize()
-            .w(px(12.))
+            .w(px(SPLITTER))
             .h_full()
+            .flex_shrink_0()
+            .justify_center()
+            .role(Role::Splitter)
+            .aria_label(tip.clone())
+            .aria_numeric_value(width.into())
+            .focusable()
+            .tab_index(0)
+            .focus_visible(move |s| s.border_2().border_color(focus))
+            .when(self.split_drag, |d| d.bg(subtle(cx)))
             .hover({
-                let color = subtle(cx);
-                move |s| s.bg(color)
+                let hover = subtle(cx);
+                move |s| s.bg(hover)
             })
+            .child(
+                div()
+                    .w(px(2.))
+                    .h(px(32.))
+                    .rounded_full()
+                    .bg(if self.split_drag {
+                        focus
+                    } else {
+                        muted(cx).opacity(0.6)
+                    }),
+            )
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
+                v.prefs.split = match e.keystroke.key.as_str() {
+                    "left" => master_width(available, width - 16.),
+                    "right" => master_width(available, width + 16.),
+                    "home" => 0.,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                v.save();
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, _, _, _| v.split_drag = true),
+                cx.listener(|v, _, _, cx| {
+                    v.split_drag = true;
+                    cx.notify();
+                }),
             );
         row()
             .flex_1()
@@ -819,20 +1076,27 @@ impl Board {
             .w_full()
             .when(!self.detail_only, |d| d.child(left).child(split))
             .child(right)
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
                 if v.split_drag && e.pressed_button == Some(MouseButton::Left) {
-                    v.prefs.split = f32::from(e.position.x) - 210.;
+                    v.prefs.split = master_width(
+                        content_width(w),
+                        (f32::from(e.position.x - SIDEBAR_WIDTH - PAGE_INSET) - SPLITTER * 0.5)
+                            .max(1.),
+                    );
                     cx.notify();
-                } else {
+                } else if v.split_drag {
                     v.split_drag = false;
+                    v.save();
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|v, _, _, _| {
+                cx.listener(|v, _, _, cx| {
                     if v.split_drag {
                         v.split_drag = false;
                         v.save();
+                        cx.notify();
                     }
                 }),
             )
@@ -843,6 +1107,34 @@ impl Board {
 mod tests {
     use super::{COST, DAYS, Labels, MODELS, PROJECTS, REQUESTS, SESSIONS, cost_cell, model_label};
 
+    #[test]
+    fn trend_tracks_remain_comparable_after_drag_or_resize() {
+        use super::{SPLITTER, TrendLayout, master_width};
+        for (window, split, stacked) in [(960., 0., true), (1340., 620., true), (1340., 0., false)]
+        {
+            let available = window - 185. - 40.;
+            let card = available - master_width(available, split) - SPLITTER;
+            assert_eq!(TrendLayout::new(card, false, false).stacked, stacked);
+        }
+        assert!(TrendLayout::new(552., false, false).stacked);
+        assert!(!TrendLayout::new(553., false, false).stacked);
+        assert!(TrendLayout::new(553., false, true).stacked);
+        assert!(TrendLayout::new(597., true, false).stacked);
+        assert!(!TrendLayout::new(598., true, false).stacked);
+    }
+    #[test]
+    fn saved_split_cannot_starve_either_pane_at_minimum_width() {
+        let available = 960. - f32::from(super::SIDEBAR_WIDTH + super::PAGE_INSET * 2.);
+        for saved in [0., 1., 294., 320., 620., f32::MAX] {
+            let left = super::master_width(available, saved);
+            assert!(left >= 294.);
+            let detail = available - left - super::SPLITTER;
+            assert!(detail >= 373.);
+            let track =
+                detail - 2. * (1. + f32::from(super::PANEL_INSET)) - 42. - 8. - super::AMOUNT_WIDTH;
+            assert!(track >= super::TRACK_MIN);
+        }
+    }
     #[test]
     fn only_fast_model_rows_get_the_suffix() {
         let mut row = serde_json::json!({"display_name":"GPT-5.4","fast_calls":0});

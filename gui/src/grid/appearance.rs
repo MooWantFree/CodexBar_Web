@@ -1,10 +1,9 @@
 //! Visual treatments shared by all the report grids. Keep the original text
 //! and sort value independent of badges, secondary labels and meters.
 use super::*;
-use gpui_kit::component::Theme;
 
 pub(super) const HEADER_HEIGHT: f32 = 36.;
-pub(super) const TOOLBAR_HEIGHT: f32 = 50.;
+pub(super) const TOOLBAR_HEIGHT: f32 = 48.;
 
 pub(super) enum GridHeight {
     Fill,
@@ -45,55 +44,20 @@ pub(super) enum Decoration {
     },
 }
 
-pub(super) fn color(cx: &App, light: u32, dark: u32) -> Hsla {
-    rgb(if cx.theme().is_dark() { dark } else { light }).into()
-}
-pub(super) fn ink(cx: &App) -> Hsla {
-    color(cx, 0x23334d, 0xe0e7f2)
-}
-pub(super) fn muted(cx: &App) -> Hsla {
-    color(cx, 0x5e6e85, 0xa0aec2)
-}
-pub(super) fn rule(cx: &App) -> Hsla {
-    color(cx, 0xe9eef5, 0x252b35)
-}
-pub(super) fn edge(cx: &App) -> Hsla {
-    color(cx, 0xdfe6ef, 0x303844)
-}
-pub(super) fn surface(cx: &App) -> Hsla {
-    color(cx, 0xffffff, 0x12161e)
-}
-
 impl Tone {
     fn colors(self, cx: &App) -> (Hsla, Hsla) {
         match self {
             Self::Blue => (accent(cx), subtle(cx)),
             Self::Green => (color(cx, 0x087457, 0x68dfbe), color(cx, 0xe6f7f1, 0x14342e)),
-            Self::Amber => (color(cx, 0x995009, 0xffc579), color(cx, 0xfff3de, 0x3b2c1b)),
+            Self::Amber => (warning(cx), color(cx, 0xfff3de, 0x3b2c1b)),
             Self::Muted => (muted(cx), color(cx, 0xeff3f8, 0x242d3a)),
         }
     }
 }
 
-pub fn apply_table_theme(cx: &mut App) {
-    let head = color(cx, 0xf6f8fc, 0x1b212c);
-    let canvas = surface(cx);
-    let hover = color(cx, 0xf2f7ff, 0x1d293b);
-    let active = subtle(cx);
-    Theme::update(cx, |theme| {
-        theme.colors.table = canvas;
-        theme.colors.table_head = head;
-        theme.colors.table_active = active;
-        theme.colors.table_hover = hover;
-        // GPUI also uses this color for the header resize handles. Keep
-        // the full hit areas and draw the horizontal rules on actual rows.
-        theme.colors.table_row_border = transparent_black();
-    });
-}
-
 pub(super) fn glyph(name: &'static str, side: f32, color: Hsla) -> Svg {
     svg()
-        .path(format!("icons/{name}.svg"))
+        .path(format!("report/{name}.svg"))
         .size(px(side))
         .flex_shrink_0()
         .text_color(color)
@@ -211,15 +175,15 @@ impl Grid {
             let icon = match key {
                 "project" => Some("folder"),
                 "key" if cell.text.contains(':') => Some("clock"),
-                "key" | "at" => Some("calendar-days"),
+                "key" | "at" => Some("calendar_ltr"),
                 "timestamp" | "fetched_at" => Some("clock"),
-                "model" if self.name == "prices" => Some("square-pen"),
+                "model" if self.name == "prices" => Some("edit"),
                 _ => None,
             };
             if let Some(icon) = icon {
                 line = line.gap_2().child(glyph(
                     icon,
-                    15.,
+                    16.,
                     if key == "project" {
                         accent(cx)
                     } else {
@@ -274,7 +238,9 @@ impl Grid {
             line = line.text_color(muted(cx));
         }
         if cell.partial_price() {
-            line = line.child(glyph("circle-alert", 14., Tone::Amber.colors(cx).0));
+            line = line
+                .text_color(warning(cx))
+                .child(glyph("error_circle", 14., warning(cx)));
         }
         if let Decoration::Cost { fee: Some(fee), .. } = &cell.decoration {
             return line.child(
@@ -291,7 +257,7 @@ impl Grid {
                         div()
                             .truncate()
                             .line_height(px(15.))
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(muted(cx))
                             .child(fee.clone()),

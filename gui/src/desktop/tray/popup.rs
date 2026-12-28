@@ -5,7 +5,7 @@ use crate::{
     locale::Labels,
     view::{app_mark, col, row},
 };
-use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
+use gpui_kit::{prelude::FluentBuilder, *};
 use tray_icon::{Rect, dpi::PhysicalPosition};
 use windows::Win32::{
     Foundation::POINT,
@@ -168,6 +168,7 @@ pub(super) fn open(
             Popup {
                 rect,
                 names,
+                labels,
                 theme,
                 sender,
                 focus,
@@ -183,6 +184,7 @@ pub(super) struct Popup {
     rect: Rect,
     names: [SharedString; ACTIONS.len()],
     theme: String,
+    labels: Labels,
     sender: async_channel::Sender<Command>,
     focus: FocusHandle,
     selected: Option<usize>,
@@ -279,7 +281,7 @@ impl Render for Popup {
             .track_focus(&self.focus)
             .role(Role::Menu)
             .aria_label("Codex Report")
-            .font_family(cx.theme().font_family.clone())
+            .font(crate::view::ui_font(cx, &self.labels))
             .text_color(ink)
             .text_size(px(14.))
             .line_height(px(20.))
@@ -316,14 +318,20 @@ impl Render for Popup {
                     .px(px(12.))
                     .gap(px(12.))
                     .flex_shrink_0()
-                    .rounded(px(7.))
+                    .rounded(crate::view::CONTROL_RADIUS)
                     .cursor_pointer()
                     .role(Role::MenuItem)
                     .aria_label(label.clone())
                     .when(selected, |d| {
                         d.bg(hover).text_color(active).aria_active_descendant()
                     })
-                    .child(svg().path(path).size(px(17.)).text_color(icon_color))
+                    .child(
+                        svg()
+                            .path(path)
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .text_color(icon_color),
+                    )
                     .child(label)
                     .on_hover(cx.listener(move |v, inside, _, cx| {
                         if *inside {

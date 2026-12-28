@@ -121,14 +121,19 @@ impl Board {
             "custom"
         });
         let trigger = Button::new("custom-dates")
+            .rounded(CONTROL_RADIUS)
             .small()
-            .icon(Icon::default().path("icons/calendar-days.svg"))
+            .icon(Icon::default().path("report/calendar_ltr.svg"))
             .label(label)
             .when(range.exact.is_some(), |b| {
                 b.tooltip(self.t("exactRangeHint"))
             })
-            .when(range.days.is_none() || self.custom, |b| b.primary())
-            .when(range.days.is_some() && !self.custom, |b| b.ghost());
+            .ghost();
+        let trigger = if self.custom {
+            open_button(trigger, cx)
+        } else {
+            selection(trigger, range.days.is_none(), cx)
+        };
         Popover::new("date-range")
             .trigger(trigger)
             .open(self.custom)
@@ -148,7 +153,7 @@ impl Board {
             .gap_1()
             .children(
                 [(true, "wholeDays"), (false, "byMinute")].map(|(days, key)| {
-                    btn(key, self.t(key), whole == days, cx, move |v, w, cx| {
+                    option_btn(key, self.t(key), whole == days, cx, move |v, w, cx| {
                         v.calendar_mode(days, w, cx)
                     })
                 }),
@@ -157,6 +162,7 @@ impl Board {
         let mut fields = row().gap_2();
         for (i, value) in [date.start(), date.end()].into_iter().enumerate() {
             let label = self.t(if i == 0 { "startTime" } else { "endTime" });
+            let missing_date = value.is_none();
             let value = value
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| self.t("chooseEnd"));
@@ -172,7 +178,7 @@ impl Board {
                             .child(value),
                     )
                     .when(!whole, |d| {
-                        d.child(TimeField::new(&self.dates.times[i]).small())
+                        d.child(TimeField::new(&self.dates.times[i]).disabled(missing_date))
                     }),
             );
         }
@@ -269,23 +275,26 @@ impl Board {
         let time =
             NaiveTime::from_hms_opt(selected.hour() as u32, selected.minute() as u32, 0).unwrap();
         let mut line = row()
-            .gap_2()
+            .gap(FORM_GAP)
             .flex_wrap()
-            .child(div().w(px(170.)).child(title(self.t("dayStart"))))
+            .child(div().w(FORM_LABEL).child(title(self.t("dayStart"))))
             .child(TimeField::new(&self.dates.cutoff));
         for hour in [0, 4, 12, 14] {
             let choice = Time::new(hour, 0, 0, 0).unwrap();
-            line = line.child(btn(
-                format!("day-{hour}"),
-                format!("{hour:02}:00"),
-                selected == choice,
-                cx,
-                move |v, w, cx| {
-                    v.dates
-                        .cutoff
-                        .update(cx, |field, cx| field.set_time(choice, w, cx));
-                },
-            ));
+            line = line.child(
+                option_btn(
+                    format!("day-{hour}"),
+                    format!("{hour:02}:00"),
+                    selected == choice,
+                    cx,
+                    move |v, w, cx| {
+                        v.dates
+                            .cutoff
+                            .update(cx, |field, cx| field.set_time(choice, w, cx));
+                    },
+                )
+                .with_size(component::Size::Medium),
+            );
         }
         line = line.child(
             btn("apply-day", self.t("apply"), true, cx, |v, w, cx| {
@@ -296,8 +305,9 @@ impl Board {
                     v.change_range(w, cx);
                 }
                 v.host.send(Command::LocalChange);
-                v.notice = v.t("saved");
+                v.feedback(crate::board::Feedback::Saved(v.t("saved")), cx);
             })
+            .with_size(component::Size::Medium)
             .disabled(self.prefs.cutoff() == time),
         );
         col().gap_2().child(line).child(
@@ -305,7 +315,7 @@ impl Board {
                 format!("{}   ·   {}", self.day_description(time), self.tz),
                 cx,
             )
-            .pl(px(178.)),
+            .pl(FORM_LABEL + FORM_GAP),
         )
     }
 }
