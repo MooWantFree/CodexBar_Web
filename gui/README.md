@@ -22,14 +22,14 @@ Windows 界面优先使用 Segoe UI Variable，中文回退到 Microsoft YaHei U
 
 [Native GUI release](../.github/workflows/release.yml) 在推送版本标签时构建并发布桌面版。请先确认标签指向的提交已包含工作流和要发布的代码。普通分支推送不会创建 Release。
 
-例如，发布 `v0.7.0` 时，在要发布的提交上运行以下命令。
+例如，发布 `v0.0.1` 时，在要发布的提交上运行以下命令。
 
 ```sh
-git tag v0.7.0
-git push origin refs/tags/v0.7.0
+git tag v0.0.1
+git push origin refs/tags/v0.0.1
 ```
 
-使用 `v0.7.0-rc.1` 这类带后缀的标签可发布预览版。工作流进入默认分支后，也可以在 Actions 里手动运行，只构建并保留 7 天产物。
+使用 `v0.0.1-rc.1` 这类带后缀的标签可发布预览版。在 Actions 里手动运行只会构建安装包，产物保留 7 天。
 
 | 平台 | 下载文件 |
 | --- | --- |
