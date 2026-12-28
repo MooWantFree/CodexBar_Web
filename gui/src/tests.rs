@@ -102,6 +102,14 @@ fn localized_labels_cover_navigation_and_injected_values() {
         for p in Page::ALL {
             assert_ne!(l.get(p.label()), p.label());
         }
+        for key in [
+            "windowMinimize",
+            "windowMaximize",
+            "windowRestore",
+            "windowClose",
+        ] {
+            assert_ne!(l.get(key), key);
+        }
         let cost = l.fill("standardRateFallback", &[("count", "3".into())]);
         assert!(cost.contains('3') && !cost.contains("{{"), "{cost}");
         assert!(

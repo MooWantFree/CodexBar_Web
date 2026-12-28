@@ -10,6 +10,8 @@ use gpui_kit::{
     *,
 };
 
+pub(crate) const SIDEBAR_WIDTH: Pixels = px(185.);
+
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
 }
@@ -132,23 +134,15 @@ pub fn metric(
 impl Board {
     fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         let mut side = col()
-            .w(px(185.))
+            .w(SIDEBAR_WIDTH)
             .h_full()
             .flex_shrink_0()
             .bg(cx.theme().background)
             .border_r_1()
             .border_color(cx.theme().border)
             .p_3()
-            .gap_1()
-            .child(
-                row()
-                    .px_2()
-                    .gap_2()
-                    .h(px(54.))
-                    .mb_2()
-                    .child(app_mark())
-                    .child(title("Codex Report")),
-            );
+            .pt_2()
+            .gap_1();
         for (i, page) in Page::ALL.into_iter().enumerate() {
             if i == 4 || i == 6 {
                 side = side.child(div().my_2().h(px(1.)).bg(cx.theme().border));
@@ -215,44 +209,6 @@ impl Board {
             |v, w, cx| v.start(Slot::Scan, Job::Scan { quota: false }, w, cx),
         )
         .disabled(busy)
-    }
-    fn top(&self, cx: &mut Context<Self>) -> Div {
-        let dir = self.host.service.home().to_string_lossy().to_string();
-        let mut header = row()
-            .w_full()
-            .gap_3()
-            .justify_between()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(23.))
-                    .child(self.t(self.prefs.page.label())),
-            );
-        let state = self.host.service.status.read().unwrap().clone();
-        let mut status = if self.host.service.config.offline {
-            self.t("offline")
-        } else {
-            self.t("liveLocal")
-        };
-        if state["scan"]["state"] == "running" {
-            status = self.t("scanning")
-        } else if let Some(t) = stamp(&state["scan"]["finished_at"]) {
-            status += &t.with_timezone(&self.tz).format("  ·  %T").to_string();
-        }
-        let mut actions = row().gap_3().child(hint(
-            "log-path",
-            row()
-                .gap_2()
-                .child(div().size(px(7.)).rounded_full().bg(rgb(0x1ba987)))
-                .child(note(status, cx)),
-            dir,
-        ));
-        if self.prefs.page != Page::Resets {
-            actions = actions.child(self.scan_button(cx));
-        }
-        header = header.child(actions);
-        header
     }
     pub fn price_toggle(&self, cx: &mut Context<Self>) -> Button {
         let current = self.prefs.range.current;
@@ -420,9 +376,10 @@ impl Board {
             .h_full()
             .min_w_0()
             .flex_1()
-            .p_5()
-            .gap_3()
-            .child(self.top(cx));
+            .px_5()
+            .pt_2()
+            .pb_5()
+            .gap_3();
         if self.prefs.page.usage() {
             body = body.child(self.filters(cx));
         }
@@ -441,10 +398,13 @@ impl Board {
             Page::Value => self.valuation(w, cx),
             Page::Settings => self.settings(w, cx),
         };
-        row()
-            .size_full()
-            .child(self.sidebar(cx))
-            .child(body.child(content))
+        col().size_full().child(self.title_bar(w, cx)).child(
+            row()
+                .min_h_0()
+                .flex_1()
+                .child(self.sidebar(cx))
+                .child(body.child(content)),
+        )
     }
 }
 impl Render for Board {

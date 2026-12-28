@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod board;
+mod chrome;
 mod desktop;
 mod grid;
 mod locale;

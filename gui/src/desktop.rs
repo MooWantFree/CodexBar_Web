@@ -55,6 +55,7 @@ fn bounds(p: &Preferences, cx: &App) -> WindowBounds {
     }
     WindowBounds::centered(None, initial, cx)
 }
+
 fn open(
     host: Desktop,
     quick: bool,
@@ -75,7 +76,7 @@ fn open(
         } else {
             size(px(960.), px(620.))
         }),
-        ..Default::default()
+        ..crate::chrome::frame_options(quick)
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(if quick {

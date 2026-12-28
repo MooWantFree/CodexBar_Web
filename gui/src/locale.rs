@@ -55,6 +55,10 @@ impl Labels {
             ("dark", "深色", "Dark", "ダーク"),
             ("open", "打开主窗口", "Open report", "メイン画面"),
             ("closeToday", "收起概览", "Close overview", "概要を閉じる"),
+            ("windowMinimize", "最小化", "Minimize", "最小化"),
+            ("windowMaximize", "最大化", "Maximize", "最大化"),
+            ("windowRestore", "还原", "Restore", "元に戻す"),
+            ("windowClose", "关闭", "Close", "閉じる"),
             ("quotaLeft", "剩余额度", "Quota remaining", "残りの利用枠"),
             (
                 "todayCalls",
