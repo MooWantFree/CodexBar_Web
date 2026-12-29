@@ -72,16 +72,29 @@ jobs:
             build-essential clang cmake pkg-config libfontconfig-dev libwayland-dev \
             libxkbcommon-x11-dev libx11-xcb-dev libvulkan1 libssl-dev libzstd-dev
 
-      - name: Build native GUI using gui/rust-toolchain.toml
+      - name: Prepare pinned Rust toolchain and lockfile
         run: |
-          rustup show active-toolchain
+          # Actions run at the repository root, outside gui/rust-toolchain.toml.
+          toolchain=$(rustup show active-toolchain)
+          echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$GITHUB_ENV"
           python ../scripts/native_release.py --sync-lock
           # Remap source paths embedded in Rust panic messages.
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cargo_home=$(cygpath -w "$cargo_home")
           fi
-          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/workspace --remap-path-prefix=$cargo_home=/cargo"
+          echo "RUSTFLAGS=--remap-path-prefix=$GITHUB_WORKSPACE=/workspace --remap-path-prefix=$cargo_home=/cargo" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: gui -> target
+          key: ${{ matrix.platform }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build native GUI using gui/rust-toolchain.toml
+        run: |
           cargo build --release --locked --bin codex-report-gui
           cargo test --release --locked --bin codex-report-gui update::
 
