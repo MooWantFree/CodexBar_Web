@@ -1,6 +1,6 @@
 [package]
 name = "codex-report-gui"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -14,10 +14,15 @@ async-channel = "2"
 chrono = "0.4"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+minisign-verify = "0.2.5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 sys-locale = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "sync", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.21"
@@ -32,9 +37,6 @@ tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 [build-dependencies]
 embed-resource = "3"
 ico = "0.5"
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.dev]
 debug = 0

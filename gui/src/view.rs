@@ -347,6 +347,20 @@ impl Board {
                             }),
                     )
                     .child(div().min_w_0().truncate().child(short))
+                    .when(
+                        page == Page::Settings && self.host.updates.read(cx).available(),
+                        |d| {
+                            d.child(div().flex_1()).child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(accent(cx))
+                                    .id("update-badge")
+                                    .role(Role::Status)
+                                    .aria_label(self.t("updateAvailable")),
+                            )
+                        },
+                    )
                     .on_click(cx.listener(move |v, _, w, cx| v.go(page, w, cx))),
             );
         }

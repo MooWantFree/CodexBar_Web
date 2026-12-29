@@ -206,14 +206,25 @@ impl Board {
     }
     pub fn settings(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut tabs = row().gap_2();
-        for (i, k) in ["generalSettings", "modelPrices", "speedMultipliers"]
-            .iter()
-            .copied()
-            .enumerate()
+        for (i, k) in [
+            "generalSettings",
+            "modelPrices",
+            "speedMultipliers",
+            "appUpdates",
+        ]
+        .iter()
+        .copied()
+        .enumerate()
         {
+            let label = if i == crate::update::UPDATES_TAB && self.host.updates.read(cx).available()
+            {
+                format!("{}  •", self.t(k))
+            } else {
+                self.t(k)
+            };
             tabs = tabs.child(option_btn(
                 k,
-                self.t(k),
+                label,
                 self.settings_tab == i,
                 cx,
                 move |v, _, _| {
@@ -223,6 +234,9 @@ impl Board {
             ));
         }
         let mut out = col().min_h_0().flex_1().gap_3().child(tabs);
+        if self.settings_tab == crate::update::UPDATES_TAB {
+            return out.child(self.update_settings(cx));
+        }
         if self.settings_tab != 0 {
             let prices = self.get(Slot::Prices);
             let speed = self.settings_tab == 2;
@@ -391,7 +405,9 @@ impl Board {
                         })
                         .with_size(component::Size::Medium)
                         .disabled(
-                            self.results.pending(Slot::Proxy) || self.results.pending(Slot::Config),
+                            self.results.pending(Slot::Proxy)
+                                || self.results.pending(Slot::Config)
+                                || self.host.updates.read(cx).busy(),
                         ),
                     ),
             )

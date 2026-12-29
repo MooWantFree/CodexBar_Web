@@ -70,6 +70,7 @@ pub struct Preferences {
     pub widths: HashMap<String, Vec<f32>>,
     pub hidden: HashMap<String, HashSet<String>>,
     pub credit: bool,
+    pub updates: crate::update::Options,
 }
 impl Preferences {
     pub fn cutoff(&self) -> NaiveTime {

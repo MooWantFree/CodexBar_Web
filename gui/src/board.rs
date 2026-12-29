@@ -159,6 +159,8 @@ impl Board {
         })
         .detach();
         if !quick {
+            cx.observe(&view.host.updates, |_, _, cx| cx.notify())
+                .detach();
             cx.observe_window_activation(w, |v, w, cx| {
                 if !w.is_window_active() && v.timeline.finish() {
                     cx.notify();
@@ -361,6 +363,9 @@ impl Board {
         self.load(w, cx)
     }
     pub fn go(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Settings && self.host.updates.read(cx).available() {
+            self.settings_tab = crate::update::UPDATES_TAB;
+        }
         self.timeline.finish();
         self.hover = None;
         self.prefs.page = page;

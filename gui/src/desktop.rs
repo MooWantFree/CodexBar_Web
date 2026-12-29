@@ -1,4 +1,8 @@
-use crate::{Board, model::Preferences};
+use crate::{
+    Board,
+    model::Preferences,
+    update::{Staged, Updater},
+};
 use anyhow::Result;
 use async_channel::Sender;
 use codex_report::service::State;
@@ -13,6 +17,8 @@ pub enum Command {
     Open,
     Quick,
     Restart,
+    Install,
+    UpdateNotice,
     Quit,
     #[cfg(windows)]
     TrayMenu {
@@ -31,6 +37,7 @@ pub struct Desktop {
     pub runtime: tokio::runtime::Handle,
     pub sender: Sender<Command>,
     pub prefs: Rc<std::cell::RefCell<Preferences>>,
+    pub updates: Entity<Updater>,
 }
 impl Desktop {
     pub fn send(&self, msg: Command) {
@@ -96,11 +103,19 @@ pub fn load_prefs(dir: &Path) -> Preferences {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool) -> Result<bool> {
+#[derive(Default)]
+pub enum Exit {
+    #[default]
+    Quit,
+    Restart,
+    Install(Staged),
+}
+
+pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool) -> Result<Exit> {
     let (tx, rx) = async_channel::unbounded();
     let prefs = load_prefs(&service.config.data);
-    let restart = Rc::new(Cell::new(false));
-    let should_restart = restart.clone();
+    let exit = Rc::new(Cell::new(Exit::Quit));
+    let on_exit = exit.clone();
     let sender = tx.clone();
     let signal = service.config.data.join(".gui-activate");
     let watcher = rt.spawn(async move {
@@ -124,7 +139,14 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
     let errors = failure.clone();
     app.run(move |cx| {
         gpui_kit::init(cx);
+        let updates = cx.new(|cx| Updater::new(service.clone(), rt.clone(), prefs.updates, cx));
+        let notify = tx.clone();
+        cx.subscribe(&updates, move |_, _: &crate::update::ShowNotice, _| {
+            let _ = notify.try_send(Command::UpdateNotice);
+        })
+        .detach();
         let host = Desktop {
+            updates,
             service,
             runtime: rt,
             prefs: Rc::new(std::cell::RefCell::new(prefs)),
@@ -150,6 +172,7 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
         }
         cx.spawn(async move |cx| {
             let mut handles: [Option<(AnyWindowHandle, WeakEntity<Board>)>; 2] = [None, None];
+            let mut notice: Option<AnyWindowHandle> = None;
             #[cfg(windows)]
             let mut tray = tray;
             while let Ok(cmd) = rx.recv().await {
@@ -160,6 +183,25 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
                     cx.update(|cx| tray.dismiss(cx));
                 }
                 match cmd {
+                    Command::UpdateNotice => {
+                        if !cx.update(|cx| host.updates.read(cx).available()) {
+                            continue;
+                        }
+                        if let Some(h) = notice
+                            && cx
+                                .update(|cx| h.update(cx, |_, w, _| w.activate_window()))
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        match cx
+                            .update(|cx| crate::update::open_notice(host.clone(), cx))
+                            .await
+                        {
+                            Ok((handle, _)) => notice = Some(handle),
+                            Err(e) => eprintln!("Update notice: {e}"),
+                        }
+                    }
                     #[cfg(windows)]
                     Command::TrayQuick(rect) => {
                         if let Some(tray) = &mut tray {
@@ -172,8 +214,17 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
                             tray.show_menu(icon, click, &host, cx).await;
                         }
                     }
-                    Command::Quit | Command::Restart => {
-                        should_restart.set(matches!(cmd, Command::Restart));
+                    Command::Quit | Command::Restart | Command::Install => {
+                        if matches!(cmd, Command::Install) {
+                            let Some(staged) =
+                                cx.update(|cx| host.updates.update(cx, |u, _| u.take_ready()))
+                            else {
+                                continue;
+                            };
+                            on_exit.set(Exit::Install(staged));
+                        } else if matches!(cmd, Command::Restart) {
+                            on_exit.set(Exit::Restart);
+                        }
                         cx.update(|cx| cx.quit());
                         break;
                     }
@@ -228,5 +279,5 @@ pub fn run(service: State, rt: tokio::runtime::Handle, tray: bool, hidden: bool)
     if let Some(e) = failure.borrow_mut().take() {
         return Err(e);
     }
-    Ok(restart.get())
+    Ok(exit.take())
 }

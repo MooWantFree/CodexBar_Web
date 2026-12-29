@@ -15,6 +15,7 @@ mod quota;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod update;
 mod usage;
 mod view;
 
@@ -53,7 +54,7 @@ struct Args {
         default_value_t = 60
     )]
     scan_interval_minutes: u32,
-    /// Avoid online price updates and account RPC.
+    /// Avoid update checks, online price updates and account RPC.
     #[arg(long)]
     offline: bool,
     #[arg(long)]
@@ -95,7 +96,8 @@ fn run() -> Result<()> {
         service::start(&s);
     }
     instance.publish_gui()?;
-    let restart = desktop::run(
+    let data = s.config.data.clone();
+    let exit = desktop::run(
         s,
         rt.handle().clone(),
         !args.no_tray && (!cfg!(target_os = "linux") || args.tray),
@@ -104,10 +106,14 @@ fn run() -> Result<()> {
     drop(rt);
     drop(db);
     drop(instance);
-    if restart {
-        std::process::Command::new(std::env::current_exe()?)
-            .args(std::env::args_os().skip(1))
-            .spawn()?;
+    match exit {
+        desktop::Exit::Quit => {}
+        desktop::Exit::Restart => {
+            std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .spawn()?;
+        }
+        desktop::Exit::Install(staged) => staged.install(&data)?,
     }
     Ok(())
 }

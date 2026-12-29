@@ -2,6 +2,8 @@ name: Native GUI release
 
 on:
   push:
+    branches: [master]
+    paths: [gui/Cargo.toml]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
@@ -10,9 +12,35 @@ on:
 permissions:
   contents: read
 
+env:
+  UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+  UPDATE_BUILD: ${{ github.run_number }}.${{ github.run_attempt }}
+
 jobs:
-  build:
+  plan:
     if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          tag=$(python3 scripts/native_release.py)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ -n "$tag" && "$GITHUB_EVENT_NAME" == push && -z "$UPDATE_PUBLIC_KEY" ]]; then
+            echo "::error::Configure the UPDATE_PUBLIC_KEY repository variable and the UPDATE_PRIVATE_KEY repository secret."
+            exit 1
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -47,6 +75,7 @@ jobs:
       - name: Build native GUI using gui/rust-toolchain.toml
         run: |
           rustup show active-toolchain
+          python ../scripts/native_release.py --sync-lock
           # Remap source paths embedded in Rust panic messages.
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -54,6 +83,7 @@ jobs:
           fi
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/workspace --remap-path-prefix=$cargo_home=/cargo"
           cargo build --release --locked --bin codex-report-gui
+          cargo test --release --locked --bin codex-report-gui update::
 
       - name: Check the executable with an empty offline profile
         run: |
@@ -82,6 +112,7 @@ jobs:
           mkdir "$PACKAGE"
           cp licenses/* "$PACKAGE/"
           install -m 755 target/release/codex-report-gui "$PACKAGE/"
+          install -m 755 target/release/codex-report-gui "dist/$PACKAGE"
           tar -czf "dist/$PACKAGE.tar.gz" "$PACKAGE"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -93,10 +124,13 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan, build]
+    if: github.event_name == 'push' && needs.plan.outputs.tag != ''
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency: native-release-${{ needs.plan.outputs.tag }}
     permissions:
       contents: write
     steps:
@@ -106,40 +140,82 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Verify all packages and publish the existing tag
+      - name: Install Minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      - name: Verify packages and sign the platform checksums
         shell: bash
         working-directory: dist
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
         run: |
           files=(
             codex-report-gui-windows-x86_64.exe
             codex-report-gui-windows-x86_64.zip
+            codex-report-gui-linux-x86_64
             codex-report-gui-linux-x86_64.tar.gz
           )
           for file in "${files[@]}"; do
             test -s "$file"
           done
           sha256sum "${files[@]}" > SHA256SUMS.txt
+          test -n "$UPDATE_PRIVATE_KEY" || { echo "::error::Missing UPDATE_PRIVATE_KEY"; exit 1; }
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_PRIVATE_KEY" | tr -d '\r' > "$key"
+          unset UPDATE_PRIVATE_KEY
+          minisign -Sm SHA256SUMS.txt -s "$key" -t "codex-report-gui $TAG $UPDATE_BUILD"
+          minisign -Vm SHA256SUMS.txt -P "$UPDATE_PUBLIC_KEY"
+
+      - name: Publish signed native release
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=()
+          while read -r _ asset; do
+            test -s "$asset"
+            files+=("$asset")
+          done < SHA256SUMS.txt
+          test "${#files[@]}" -eq 4
+
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            # A version bump may create a tag, never move one. A retry can
+            # finish a release if its first attempt already created the tag.
+            existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
+              --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+            if [[ -z "$existing" ]]; then
+              gh api --method POST "repos/$GH_REPO/git/refs" \
+                -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+            fi
+          fi
 
           # An older build must not publish after the tag has moved again.
-          current=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          current=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
           if [[ "$current" != "$GITHUB_SHA" ]]; then
             echo "::error::The release tag no longer points to this build."
             exit 1
           fi
-          if gh release view "$GITHUB_REF_NAME" --json tagName > /dev/null 2>&1; then
+          if gh release view "$TAG" --json tagName > /dev/null 2>&1; then
+            if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+              echo "Release $TAG already exists. Only explicit tag pushes replace assets."
+              exit 0
+            fi
             # Keep the release URL and edited notes. Publish checksums last.
-            gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
-            gh release upload "$GITHUB_REF_NAME" --clobber SHA256SUMS.txt
+            gh release upload "$TAG" --clobber "${files[@]}"
+            gh release upload "$TAG" --clobber SHA256SUMS.txt
+            gh release upload "$TAG" --clobber SHA256SUMS.txt.minisig
             exit 0
           fi
 
           options=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$TAG" == *-* ]]; then
             options+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "Codex Token Report $GITHUB_REF_NAME" "${options[@]}" \
-            "${files[@]}" SHA256SUMS.txt
+          gh release create "$TAG" --verify-tag --generate-notes \
+            --title "Codex Token Report $TAG" "${options[@]}" \
+            "${files[@]}" SHA256SUMS.txt SHA256SUMS.txt.minisig
