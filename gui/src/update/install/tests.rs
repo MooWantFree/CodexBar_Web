@@ -84,21 +84,30 @@ fn wait_for_parent() {
 #[test]
 fn bounded_stream_rejects_truncation_extra_bytes_and_bad_sha256() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
-    for (body, valid) in [
-        ("ne", false),
-        ("new!", false),
-        ("bad", false),
-        ("new", true),
+    for (body, expected, length, valid) in [
+        ("ne", Some(3), Some(2), false),
+        ("new!", Some(3), Some(4), false),
+        ("bad", Some(3), Some(3), false),
+        ("new", Some(3), Some(3), true),
+        ("new", None, Some(3), true),
+        ("new", None, None, true),
+        ("bad", None, None, false),
+        ("", None, None, false),
+        ("new", None, Some(MAX_SIZE + 1), false),
+        ("ne", Some(3), None, false),
+        ("new!", Some(3), None, false),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let server = thread::spawn(move || -> Result<()> {
             let (mut stream, _) = listener.accept()?;
             let _ = stream.read(&mut [0; 1024])?;
+            let header = length
+                .map(|n| format!("Content-Length: {n}\r\n"))
+                .unwrap_or_default();
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 200 OK\r\n{header}Connection: close\r\n\r\n{body}"
             )?;
             Ok(())
         });
@@ -110,9 +119,12 @@ fn bounded_stream_rejects_truncation_extra_bytes_and_bad_sha256() -> Result<()> 
                 .send()
                 .await?;
             let progress = std::cell::Cell::new(0);
-            let staged = stage(response, 3, format!("{:x}", Sha256::digest(b"new")), |p| {
-                progress.set(p)
-            })
+            let staged = stage(
+                response,
+                expected,
+                format!("{:x}", Sha256::digest(b"new")),
+                |p| progress.set(p),
+            )
             .await;
             assert_eq!(staged.is_ok(), valid);
             if let Ok(staged) = staged {

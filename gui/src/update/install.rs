@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
 mod tests;
+pub(super) const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
 pub(super) fn hash(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
@@ -101,10 +102,17 @@ impl Staged {
 
 pub(super) async fn stage(
     mut response: reqwest::Response,
-    size: u64,
+    expected: Option<u64>,
     sha256: String,
     progress: impl Fn(u8),
 ) -> Result<Staged> {
+    let length = response.content_length();
+    if let (Some(expected), Some(actual)) = (expected, length) {
+        ensure!(expected == actual, "Unexpected download size");
+    }
+    let size = expected.or(length);
+    let limit = size.unwrap_or(MAX_SIZE);
+    ensure!((1..=MAX_SIZE).contains(&limit), "Invalid release size");
     let staged = Staged::new(&std::env::current_exe()?, sha256)?;
     let mut out = tokio::fs::File::create_new(staged.path()).await?;
     let mut bytes = 0;
@@ -115,15 +123,22 @@ pub(super) async fn stage(
         .map_err(reqwest::Error::without_url)?
     {
         bytes += chunk.len() as u64;
-        ensure!(bytes <= size, "Download exceeds expected size");
+        ensure!(bytes <= limit, "Download exceeds expected size");
         out.write_all(&chunk).await?;
-        let percent = (bytes * 100 / size) as u8;
-        if percent != last {
+        if let Some(percent) = size.map(|n| (bytes * 100 / n) as u8)
+            && percent != last
+        {
             progress(percent);
             last = percent;
         }
     }
-    ensure!(bytes == size, "Incomplete download");
+    ensure!(
+        bytes > 0 && size.is_none_or(|n| n == bytes),
+        "Incomplete download"
+    );
+    if last != 100 {
+        progress(100);
+    }
     out.flush().await?;
     out.sync_all().await?;
     drop(out);

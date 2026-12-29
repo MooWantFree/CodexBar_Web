@@ -258,6 +258,12 @@ impl Labels {
             ("updateLater", "稍后提醒", "Remind me later", "後で通知"),
             ("hideUpdate", "隐藏", "Hide", "非表示"),
             (
+                "updateApiRateLimit",
+                "GitHub 查询次数已达上限，请稍后重试",
+                "GitHub rate limit reached. Try again later.",
+                "GitHub のリクエスト上限に達しました。しばらくしてから再試行してください",
+            ),
+            (
                 "updateFailed",
                 "更新失败",
                 "Update failed",

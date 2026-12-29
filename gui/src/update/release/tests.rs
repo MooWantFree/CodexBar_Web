@@ -28,7 +28,7 @@ fn sample() -> Snapshot {
                 "{HASH}  codex-report-gui-windows-x86_64.exe\n{HASH}  codex-report-gui-linux-x86_64\n"
             ),
             signature: SIG.into(),
-            size: 3,
+            size: Some(3),
             digest: Some(format!("sha256:{HASH}")),
         }),
     }
@@ -109,6 +109,41 @@ fn same_tag_only_changed_binary_is_offered_and_never_downgrades() -> Result<()> 
 }
 
 #[test]
+fn latest_signed_assets_identify_a_rebuild_without_api_metadata() -> Result<()> {
+    let mut manifest = sample().manifest.unwrap();
+    manifest.size = None;
+    manifest.digest = None;
+    let snap = Snapshot::stable(manifest, KEY, 123)?;
+    assert_eq!(snap.tag, "v0.0.1");
+    assert!(!snap.previews);
+    let mut cached: Snapshot = serde_json::from_slice(&serde_json::to_vec(&snap)?)?;
+    if platform().is_some() {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("app");
+        fs::write(&exe, "old")?;
+        let offer = cached
+            .offer(Some(KEY), "0.0.1", Some("42.1"), &exe)?
+            .unwrap();
+        let file = offer.file.unwrap();
+        assert_eq!(file.build, "42.2");
+        assert_eq!(file.sha256, HASH);
+        assert_eq!(file.size, None);
+        fs::write(&exe, "new")?;
+        assert!(
+            cached
+                .offer(Some(KEY), "0.0.1", Some("42.2"), &exe)?
+                .is_none()
+        );
+        cached.tag = "v0.0.2".into();
+        assert!(cached.offer(Some(KEY), "0.0.1", None, &exe).is_err());
+    }
+    let mut tampered = cached.manifest.unwrap();
+    tampered.signature = SIG.replace("v0.0.1", "v0.0.2");
+    assert!(Snapshot::stable(tampered, KEY, 124).is_err());
+    Ok(())
+}
+
+#[test]
 fn signature_binds_both_platforms_tag_build_and_github_digest() -> Result<()> {
     let win = "codex-report-gui-windows-x86_64.exe";
     let linux = "codex-report-gui-linux-x86_64";
@@ -178,7 +213,7 @@ fn saved_proxy_covers_api_checksums_signature_download_and_redirects() -> Result
     let file = Download {
         build: "42.2".into(),
         tag: "v0.0.1".into(),
-        size: 3,
+        size: Some(3),
         sha256: HASH.into(),
     };
     for (i, host) in [
@@ -187,6 +222,9 @@ fn saved_proxy_covers_api_checksums_signature_download_and_redirects() -> Result
         "github.com",
         "github.com",
         "release-assets.githubusercontent.com",
+        "github.com",
+        "github.com",
+        "api.github.com",
     ]
     .into_iter()
     .enumerate()
@@ -212,13 +250,32 @@ fn saved_proxy_covers_api_checksums_signature_download_and_redirects() -> Result
         });
         rt.block_on(async {
             match i {
-                0 => assert!(check(&service, Options::default(), true).await.is_err()),
+                0 => assert!(
+                    check(
+                        &service,
+                        Options {
+                            previews: true,
+                            ..Options::default()
+                        },
+                        true
+                    )
+                    .await
+                    .is_err()
+                ),
                 3 => assert!(download(&service, file.clone(), |_| {}).await.is_err()),
+                7 => assert!(
+                    optional_notes(&client(&service).await?, &file.tag)
+                        .await
+                        .is_none()
+                ),
                 _ => {
-                    let url = if i == 4 {
-                        format!("https://{host}/asset")
-                    } else {
-                        asset_url(&file.tag, if i == 1 { SUMS } else { SIGNATURE })
+                    let url = match i {
+                        1 => asset_url(&file.tag, SUMS),
+                        2 => asset_url(&file.tag, SIGNATURE),
+                        4 => format!("https://{host}/asset"),
+                        5 => latest_asset_url(SUMS),
+                        6 => latest_asset_url(SIGNATURE),
+                        _ => unreachable!(),
                     };
                     assert!(request(&client(&service).await?, url, 5).await.is_err());
                 }

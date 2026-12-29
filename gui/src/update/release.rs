@@ -37,6 +37,10 @@ fn asset_url(tag: &str, name: &str) -> String {
     format!("https://github.com/{REPO}/releases/download/{tag}/{name}")
 }
 
+fn latest_asset_url(name: &str) -> String {
+    format!("https://github.com/{REPO}/releases/latest/download/{name}")
+}
+
 fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -89,6 +93,16 @@ async fn request(client: &Client, url: String, timeout: u64) -> Result<Response>
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
+    if response.url().host_str() == Some("api.github.com")
+        && (response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || (response.status() == reqwest::StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")))
+    {
+        bail!("updateApiRateLimit");
+    }
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "GitHub HTTP {}",
@@ -122,6 +136,11 @@ struct Release {
     body: Option<String>,
     assets: Vec<Asset>,
 }
+
+fn notes(body: Option<String>) -> String {
+    body.unwrap_or_default().trim().chars().take(8192).collect()
+}
+
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -163,7 +182,7 @@ struct Snapshot {
 struct Manifest {
     sums: String,
     signature: String,
-    size: u64,
+    size: Option<u64>,
     digest: Option<String>,
 }
 
@@ -176,7 +195,7 @@ pub(super) struct Offer {
 #[derive(Clone)]
 pub(super) struct Download {
     tag: String,
-    size: u64,
+    size: Option<u64>,
     sha256: String,
     pub build: String,
 }
@@ -187,13 +206,21 @@ fn build_number(value: &str) -> Result<(u64, u64)> {
 }
 
 impl Manifest {
-    fn verify(&self, key: &str, tag: &str, asset: &str) -> Result<(String, (u64, u64))> {
+    fn signed_release(&self, key: &str) -> Result<(String, (u64, u64))> {
         let signature = Signature::decode(&self.signature)?;
         PublicKey::from_base64(key.trim())?.verify(self.sums.as_bytes(), &signature, false)?;
-        let build = signature
+        let (tag, build) = signature
             .trusted_comment()
-            .strip_prefix(&format!("codex-report-gui {tag} "))
+            .strip_prefix("codex-report-gui ")
+            .and_then(|v| v.split_once(' '))
             .context("Wrong signed release")?;
+        ensure!(version(tag).is_some(), "Invalid signed release tag");
+        Ok((tag.to_owned(), build_number(build)?))
+    }
+
+    fn verify(&self, key: &str, tag: &str, asset: &str) -> Result<(String, (u64, u64))> {
+        let (signed_tag, build) = self.signed_release(key)?;
+        ensure!(signed_tag == tag, "Wrong signed release");
         let mut hashes = self.sums.lines().filter_map(|line| {
             let (hash, name) = line.split_once("  ")?;
             (name == asset).then_some(hash)
@@ -212,20 +239,36 @@ impl Manifest {
             );
         }
         ensure!(
-            (1..=256 * 1024 * 1024).contains(&self.size),
+            self.size
+                .is_none_or(|n| (1..=install::MAX_SIZE).contains(&n)),
             "Invalid release size"
         );
-        Ok((hash.to_owned(), build_number(build)?))
+        Ok((hash.to_owned(), build))
     }
 }
 
 impl Snapshot {
+    fn stable(manifest: Manifest, key: &str, now: i64) -> Result<Self> {
+        let (tag, _) = manifest.signed_release(key)?;
+        ensure!(
+            version(&tag).is_some_and(|v| v.pre.is_empty()),
+            "Unexpected prerelease"
+        );
+        Ok(Self {
+            at: now,
+            previews: false,
+            tag,
+            notes: String::new(),
+            manifest: Some(manifest),
+        })
+    }
+
     fn fresh(&self, options: Options, now: i64) -> bool {
         self.previews == options.previews && (0..DAY).contains(&now.saturating_sub(self.at))
     }
 
     fn offer(
-        self,
+        &self,
         key: Option<&str>,
         current: &str,
         build: Option<&str>,
@@ -237,7 +280,7 @@ impl Snapshot {
             return Ok(None);
         }
         let file = match (
-            self.manifest,
+            self.manifest.as_ref(),
             key.filter(|k| !k.trim().is_empty()),
             platform(),
         ) {
@@ -265,14 +308,28 @@ impl Snapshot {
             _ => return Ok(None),
         };
         Ok(Some(Offer {
-            tag: self.tag,
-            notes: self.notes,
+            tag: self.tag.clone(),
+            notes: self.notes.clone(),
             file,
         }))
     }
 }
 
 async fn fetch(client: &Client, previews: bool, now: i64) -> Result<Snapshot> {
+    // Published stable binaries can identify the release from the signed
+    // comment alone, even when a shared proxy exhausts the REST API quota.
+    if !previews
+        && platform().is_some()
+        && let Some(key) = PUBLIC_KEY.filter(|key| !key.trim().is_empty())
+    {
+        let manifest = Manifest {
+            sums: text(client, latest_asset_url(SUMS), 16384).await?,
+            signature: text(client, latest_asset_url(SIGNATURE), 4096).await?,
+            size: None,
+            digest: None,
+        };
+        return Snapshot::stable(manifest, key, now);
+    }
     let suffix = if previews { "?per_page=100" } else { "/latest" };
     let url = format!("https://api.github.com/repos/{REPO}/releases{suffix}");
     let json = text(client, url, 8 * 1024 * 1024).await?;
@@ -281,13 +338,7 @@ async fn fetch(client: &Client, previews: bool, now: i64) -> Result<Snapshot> {
         at: now,
         previews,
         tag: release.tag_name,
-        notes: release
-            .body
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(8192)
-            .collect(),
+        notes: notes(release.body),
         manifest: None,
     };
     if version(&snap.tag).unwrap() < Version::parse(VERSION)? {
@@ -305,11 +356,22 @@ async fn fetch(client: &Client, previews: bool, now: i64) -> Result<Snapshot> {
         snap.manifest = Some(Manifest {
             sums: text(client, asset_url(&snap.tag, SUMS), 16384).await?,
             signature: text(client, asset_url(&snap.tag, SIGNATURE), 4096).await?,
-            size: asset.size,
+            size: Some(asset.size),
             digest: asset.digest.clone(),
         });
     }
     Ok(snap)
+}
+
+// Only fetch notes for a verified offer. API errors cannot veto an update.
+async fn optional_notes(client: &Client, tag: &str) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
+    let body = tokio::time::timeout(Duration::from_secs(3), text(client, url, 512 * 1024))
+        .await
+        .ok()?
+        .ok()?;
+    let release = select(&body, false).ok()??;
+    (release.tag_name == tag).then(|| notes(release.body))
 }
 
 pub(super) async fn check(
@@ -333,21 +395,30 @@ pub(super) async fn check(
     } else {
         None
     };
-    let (snapshot, save) = match cached {
+    let (snapshot, http) = match cached {
         Some(snapshot) => (snapshot, None),
         None => {
-            let snapshot = fetch(&client(service).await?, options.previews, now).await?;
-            let bytes = serde_json::to_vec(&snapshot)?;
-            (snapshot, Some(bytes))
+            let http = client(service).await?;
+            (fetch(&http, options.previews, now).await?, Some(http))
         }
     };
     let next_check = snapshot.at + DAY;
-    let offer = tokio::task::spawn_blocking(move || {
-        snapshot.offer(PUBLIC_KEY, VERSION, BUILD, &std::env::current_exe()?)
+    let (mut snapshot, mut offer) = tokio::task::spawn_blocking(move || {
+        let offer = snapshot.offer(PUBLIC_KEY, VERSION, BUILD, &std::env::current_exe()?)?;
+        Ok::<_, anyhow::Error>((snapshot, offer))
     })
     .await??;
-    let fresh = save.is_some();
-    if let Some(bytes) = save {
+    let fresh = http.is_some();
+    if let Some(http) = http {
+        if !options.previews
+            && let Some(candidate) = offer.as_mut()
+            && candidate.file.is_some()
+            && let Some(notes) = optional_notes(&http, &candidate.tag).await
+        {
+            snapshot.notes.clone_from(&notes);
+            candidate.notes = notes;
+        }
+        let bytes = serde_json::to_vec(&snapshot)?;
         let tmp = path.with_extension("tmp");
         if tokio::fs::write(&tmp, bytes).await.is_ok() {
             let _ = tokio::fs::rename(tmp, path).await;
