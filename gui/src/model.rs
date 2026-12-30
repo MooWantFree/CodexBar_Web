@@ -271,6 +271,24 @@ impl Results {
     pub fn pending(&self, slot: Slot) -> bool {
         self.pending.contains_key(&slot)
     }
+    pub fn scanning(&self) -> bool {
+        self.pending(Slot::Scan) || self.get(Slot::Scan)["state"] == "running"
+    }
+    // Keep the last completed scan visible across brief file watcher runs.
+    // Explicit scans show progress immediately via the pending ticket.
+    pub fn update_scan(&mut self, scan: &Value, now: DateTime<Utc>) -> bool {
+        if self.get(Slot::Scan) == scan {
+            return false;
+        }
+        if scan["state"] == "running"
+            && stamp(&scan["started_at"])
+                .is_some_and(|start| now - start < chrono::Duration::milliseconds(500))
+        {
+            return false;
+        }
+        self.store(Slot::Scan, scan.clone());
+        true
+    }
     pub fn start(&mut self, slot: Slot) -> u64 {
         self.serial += 1;
         self.pending.insert(slot, self.serial);

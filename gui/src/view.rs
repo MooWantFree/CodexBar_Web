@@ -500,8 +500,10 @@ impl Board {
         bar.child(meta)
     }
     pub(crate) fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let scan = self.host.service.status.read().unwrap()["scan"].clone();
-        let scan_error = scan["state"] == "error" && self.dismissed_scan.as_ref() != Some(&scan);
+        let scan = self.get(Slot::Scan);
+        let scan_error = !self.results.pending(Slot::Scan)
+            && scan["state"] == "error"
+            && self.dismissed_scan.as_ref() != Some(scan);
         let (message, source, failure) = match &self.feedback {
             Some(Feedback::Error { message, source }) => (message.clone(), *source, true),
             _ if scan_error => (
@@ -571,6 +573,7 @@ impl Board {
             );
         }
         let dismiss = self.t("dismissMessage");
+        let scan = scan.clone();
         Some(
             bar.child(
                 Button::new("dismiss-message")

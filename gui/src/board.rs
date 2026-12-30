@@ -193,10 +193,12 @@ impl Board {
             view.load(w, cx);
         }
         let mut changes = view.host.service.revision.subscribe();
+        view.sync_scan(cx);
         view.revision_watch = Some(cx.spawn_in(w, async move |weak, cx| {
             while changes.changed().await.is_ok() {
                 if weak
                     .update_in(cx, |v, w, cx| {
+                        v.sync_scan(cx);
                         if !v.results.pending(Slot::Scan) {
                             v.on_scan(w, cx);
                         }
@@ -209,20 +211,16 @@ impl Board {
         }));
         cx.spawn_in(w, async move |weak, cx| {
             let mut last = Instant::now();
-            let mut last_scan = Value::Null;
             loop {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 if weak
                     .update_in(cx, |v, w, cx| {
-                        let state = v.host.service.status.read().unwrap().clone();
-                        if last_scan != state["scan"] {
-                            last_scan = state["scan"].clone();
-                            cx.notify();
-                        }
-                        let revision = txt(&state["pricing_revision"]);
-                        let change = revision != v.last_price;
-                        v.last_price = revision.to_owned();
-                        if change {
+                        v.sync_scan(cx);
+                        let revision =
+                            txt(&v.host.service.status.read().unwrap()["pricing_revision"])
+                                .to_owned();
+                        if revision != v.last_price {
+                            v.last_price = revision;
                             v.load(w, cx);
                         }
                         if let Some(days) = v.prefs.range.days
@@ -243,6 +241,13 @@ impl Board {
         })
         .detach();
         view
+    }
+    // Sample on service events and the periodic check, never on hover redraws.
+    fn sync_scan(&mut self, cx: &mut Context<Self>) {
+        let state = self.host.service.status.read().unwrap();
+        if self.results.update_scan(&state["scan"], Utc::now()) {
+            cx.notify();
+        }
     }
     pub fn feedback(&mut self, message: Feedback, cx: &mut Context<Self>) {
         self.clear_feedback = if matches!(message, Feedback::Error { .. }) {
@@ -530,6 +535,9 @@ impl Board {
             let _ = weak.update_in(cx, |view, w, cx| {
                 if !view.results.accept(slot, ticket) {
                     return;
+                }
+                if slot == Slot::Scan {
+                    view.sync_scan(cx);
                 }
                 match result {
                     Ok(value) => {

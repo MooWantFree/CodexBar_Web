@@ -24,6 +24,44 @@ fn old_selection_cannot_overwrite_newer_results() {
 }
 
 #[test]
+fn brief_watcher_scans_keep_the_previous_timestamp_until_completion() {
+    let mut results = Results::default();
+    let previous = json!({"state":"complete","finished_at":"2026-12-30T11:59:59Z"});
+    let running = json!({"state":"running","started_at":"2026-12-30T12:00:00Z"});
+    let done = json!({"state":"complete","finished_at":"2026-12-30T12:00:00.084Z"});
+    let now = stamp(&running["started_at"]).unwrap() + chrono::Duration::milliseconds(50);
+    assert!(results.update_scan(&previous, now));
+    assert!(!results.update_scan(&running, now));
+    assert!(!results.scanning());
+    assert_eq!(results.get(Slot::Scan), &previous);
+    let finished = stamp(&done["finished_at"]).unwrap();
+    assert!(results.update_scan(&done, finished));
+    assert_eq!(results.get(Slot::Scan), &done);
+    assert!(!results.update_scan(&done, finished));
+}
+
+#[test]
+fn manual_and_long_background_scans_still_show_progress_and_errors() {
+    let mut results = Results::default();
+    let running = json!({"state":"running","started_at":"2026-12-30T12:00:00Z"});
+    let start = stamp(&running["started_at"]).unwrap();
+    let ticket = results.start(Slot::Scan);
+    assert!(results.scanning());
+    assert!(!results.update_scan(&running, start));
+    assert!(results.scanning());
+    assert!(results.accept(Slot::Scan, ticket));
+    assert!(!results.scanning());
+
+    let later = start + chrono::Duration::seconds(1);
+    assert!(results.update_scan(&running, later));
+    assert!(results.scanning());
+    let failed = json!({"state":"error","error":"unavailable"});
+    assert!(results.update_scan(&failed, later));
+    assert!(!results.scanning());
+    assert_eq!(results.get(Slot::Scan), &failed);
+}
+
+#[test]
 fn two_reset_markers_keep_microseconds_and_use_an_exclusive_end() {
     let mut period = Period::default();
     let start = stamp(&json!("2024-01-01T16:45:29.123456Z")).unwrap();

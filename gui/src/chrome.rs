@@ -1,7 +1,7 @@
 //! The main window uses its report header as the platform title bar.
 use crate::{
     Board,
-    model::{Page, stamp},
+    model::{Page, Slot, stamp},
     view::{PAGE_INSET, SIDEBAR_WIDTH, accent, app_mark, bg, hint, note, row, title},
 };
 #[cfg(windows)]
@@ -61,16 +61,15 @@ impl Board {
 
     fn title_actions(&self, cx: &mut Context<Self>) -> Div {
         let dir = self.host.service.home().to_string_lossy().to_string();
-        let state = self.host.service.status.read().unwrap().clone();
         let (mut status, mut dot) = if self.host.service.config.offline {
             (self.t("offline"), cx.theme().muted_foreground)
         } else {
             (self.t("liveLocal"), rgb(0x1ba987).into())
         };
-        if state["scan"]["state"] == "running" {
+        if self.results.scanning() {
             status = self.t("scanning");
             dot = accent(cx);
-        } else if let Some(t) = stamp(&state["scan"]["finished_at"]) {
+        } else if let Some(t) = stamp(&self.get(Slot::Scan)["finished_at"]) {
             status += &t.with_timezone(&self.tz).format("  ·  %T").to_string();
         }
         let mut actions = row().flex_shrink_0().gap_3().child(hint(
