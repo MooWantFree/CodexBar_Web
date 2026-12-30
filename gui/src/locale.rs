@@ -51,6 +51,19 @@ impl Labels {
         for (k, zh, en, ja) in [
             ("priceCurrent", "现价", "Current price", "現行価格"),
             ("priceSaved", "快照价", "Saved price", "保存価格"),
+            ("thisCycle", "本周期", "This cycle", "今期"),
+            (
+                "cycleHint",
+                "从本次 Codex 周额度重置至今",
+                "Since the last weekly Codex quota reset",
+                "Codex の週間利用枠の前回リセットから現在まで",
+            ),
+            (
+                "cycleUnavailable",
+                "暂时无法确定本周期的开始时间，请刷新额度。",
+                "The current weekly cycle start is unknown. Refresh your quota to check again.",
+                "今期の開始時刻を確認できません。利用枠を更新してください。",
+            ),
             ("navProjects", "项目用量", "Projects", "プロジェクト"),
             ("navSessions", "会话用量", "Sessions", "セッション"),
             ("shortPartial", "计价不全", "Partial", "一部未計算"),

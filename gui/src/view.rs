@@ -416,25 +416,39 @@ impl Board {
             }))
         }))
     }
-    fn filters(&self, cx: &mut Context<Self>) -> Div {
-        let mut quick = row().gap_1().flex_wrap();
+    fn filters(&self, cycle_available: bool, cx: &mut Context<Self>) -> Div {
         let range = &self.prefs.range;
-        for (days, k) in [
-            (1, "today"),
-            (7, "last7Days"),
-            (30, "last30Days"),
-            (90, "last90Days"),
-            (0, "allTime"),
-        ] {
-            quick = quick.child(option_btn(
-                k,
-                self.t(k),
+        let day_button = |days, key: &'static str, cx: &mut Context<Self>| {
+            option_btn(
+                key,
+                self.t(key),
                 range.days == Some(days),
                 cx,
                 move |v, w, cx| v.shortcut(days, w, cx),
-            ));
-        }
-        quick = quick.child(self.range_picker(cx));
+            )
+        };
+        let cycle = option_btn(
+            "thisCycle",
+            self.t("thisCycle"),
+            range.this_cycle,
+            cx,
+            Self::select_cycle,
+        )
+        .disabled(!cycle_available)
+        .tooltip(self.t(if cycle_available {
+            "cycleHint"
+        } else {
+            "cycleUnavailable"
+        }));
+        let quick = row()
+            .gap_1()
+            .flex_wrap()
+            .child(day_button(1, "today", cx))
+            .child(cycle)
+            .child(day_button(7, "last7Days", cx))
+            .child(day_button(30, "last30Days", cx))
+            .child(day_button(0, "allTime", cx))
+            .child(self.range_picker(cx));
         let modes = row()
             .gap_1()
             .child(self.price_toggle(cx))
@@ -457,12 +471,15 @@ impl Board {
                 .child(quick)
                 .child(modes),
         );
+        if range.this_cycle && !cycle_available {
+            return bar;
+        }
         let desc = self.range_description();
         let mut meta = row()
             .gap_3()
             .flex_wrap()
             .child(note(format!("{desc}   ·   {}", self.tz), cx));
-        if range.exact.is_some() {
+        if range.exact.is_some() && !range.this_cycle {
             meta = meta.child(btn(
                 "return-resets",
                 self.t("backResets"),
@@ -601,10 +618,23 @@ impl Board {
             .pt_2()
             .pb(PAGE_INSET)
             .gap(PANEL_GAP);
+        let cycle_available = self.prefs.page.usage()
+            && cycle_start(self.get(Slot::Account), chrono::Utc::now()).is_some();
         if self.prefs.page.usage() {
-            body = body.child(self.filters(cx));
+            body = body.child(self.filters(cycle_available, cx));
         }
         let content = match self.prefs.page {
+            page if page.usage() && self.prefs.range.this_cycle && !cycle_available => {
+                let busy = self.results.pending(Slot::Account);
+                panel(cx).child(note(
+                    self.t(if busy {
+                        "readingAccountQuota"
+                    } else {
+                        "cycleUnavailable"
+                    }),
+                    cx,
+                ))
+            }
             Page::Overview => self.overview(w, cx),
             Page::Ledger => self.ledger(w, cx),
             Page::Projects | Page::Sessions => self.explorer(w, cx),

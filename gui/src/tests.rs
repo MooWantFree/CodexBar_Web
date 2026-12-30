@@ -62,6 +62,73 @@ fn manual_and_long_background_scans_still_show_progress_and_errors() {
 }
 
 #[test]
+fn cycle_shortcut_uses_the_codex_week_and_preserves_exact_reset_times() {
+    let fetched = "2026-12-28T09:11:22Z";
+    let mut account = json!({"status":"ready","fetched_at":fetched});
+    let report = json!({"fetched_at":fetched,"windows":[
+        {"limit_id":"codex","window_minutes":300,"cycle_start_at":"2026-12-28T09:00:00Z"},
+        {"limit_id":"other","window_minutes":10080,"cycle_start_at":"2026-12-25T04:00:00Z"},
+        {"limit_id":"codex","window_minutes":10080.0,
+         "cycle_start_at":"2026-12-28T04:34:56.123456Z","cycle_start_estimated":true,
+         "resets_at":"2027-01-04T04:34:56Z"}
+    ]});
+    account["weekly_cycle"] = weekly_cycle(&account, &report).unwrap();
+    let now = stamp(&json!("2026-12-30T17:30:02Z")).unwrap();
+    let start = cycle_start(&account, now).unwrap();
+    assert_eq!(account["weekly_cycle"]["estimated"], true);
+    let mut range = Period {
+        current: true,
+        hourly: true,
+        ..Period::default()
+    };
+    range.cycle_to_now(start, now, Taipei);
+    assert!(range.this_cycle && range.days.is_none() && !range.is_whole());
+    assert_eq!(range.start, "2026-12-28 12:34");
+    assert_eq!(range.end, "2026-12-31 01:30");
+    let cutoff = "04:00".parse().unwrap();
+    let parsed = Range::parse(&range.params(cutoff), Taipei.name()).unwrap();
+    assert_eq!(
+        parsed.start_at.as_deref(),
+        Some("2026-12-28T04:34:56.123456+00:00")
+    );
+    assert_eq!(
+        parsed.end_before.as_deref(),
+        Some("2026-12-30T17:30:02+00:00")
+    );
+    let mut restored: Period =
+        serde_json::from_value(serde_json::to_value(&range).unwrap()).unwrap();
+    assert_eq!(restored, range);
+    let later = now + chrono::Duration::hours(8);
+    restored.cycle_to_now(start, later, Taipei);
+    assert_eq!(restored.end, "2026-12-31 09:30");
+    assert!(restored.current && restored.hourly);
+    restored.shortcut(7, later.date_naive(), None);
+    assert!(!restored.this_cycle && restored.exact.is_none());
+    range.between(start, now, Taipei);
+    assert!(!range.this_cycle && range.exact.is_some());
+}
+
+#[test]
+fn cycle_shortcut_rejects_expired_missing_or_unrelated_readings() {
+    let mut account = json!({"status":"unavailable","history_directory_verified":true,
+                            "history_fetched_at":"2026-12-30T04:00:00Z"});
+    let report = json!({"saved":true,"fetched_at":"2026-12-30T04:00:00Z","windows":[
+        {"limit_id":"codex","window_minutes":10080,"cycle_start_at":"2026-12-25T01:00:00Z",
+         "resets_at":"2027-01-01T01:00:00Z"}
+    ]});
+    let reset = stamp(&report["windows"][0]["resets_at"]).unwrap();
+    assert!(cycle_start(&account, reset).is_none());
+    account["weekly_cycle"] = weekly_cycle(&account, &report).unwrap();
+    assert!(cycle_start(&account, reset - chrono::Duration::seconds(1)).is_some());
+    assert!(cycle_start(&account, reset).is_none());
+    account["history_directory_verified"] = json!(false);
+    assert!(weekly_cycle(&account, &report).is_none());
+    account["history_directory_verified"] = json!(true);
+    account["history_fetched_at"] = json!("2026-12-30T04:01:00Z");
+    assert!(weekly_cycle(&account, &report).is_none());
+}
+
+#[test]
 fn two_reset_markers_keep_microseconds_and_use_an_exclusive_end() {
     let mut period = Period::default();
     let start = stamp(&json!("2024-01-01T16:45:29.123456Z")).unwrap();
@@ -214,6 +281,9 @@ fn localized_labels_cover_navigation_and_injected_values() {
             "projectsShort",
             "priceSaved",
             "priceCurrent",
+            "thisCycle",
+            "cycleHint",
+            "cycleUnavailable",
             "shortPartial",
             "outputShort",
             "showAllDates",
@@ -258,6 +328,7 @@ fn missing_preferences_default_and_invalid_pages_are_rejected() {
     let p: Preferences = serde_json::from_str(r#"{"lang":"zh","range":{"days":30}}"#).unwrap();
     assert!(p.widths.is_empty());
     assert_eq!(p.range.days, Some(30));
+    assert!(!p.range.this_cycle);
     assert!(!p.range.hourly);
     assert_eq!(p.page, Page::Overview);
     assert!(serde_json::from_str::<Preferences>(r#"{"page":"absent"}"#).is_err());

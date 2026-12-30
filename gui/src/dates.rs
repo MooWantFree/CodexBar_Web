@@ -1,5 +1,10 @@
 //! Single-month range selection and the local reporting-day boundary.
-use crate::{Board, desktop::Command, model::Period, view::*};
+use crate::{
+    Board,
+    desktop::Command,
+    model::{Period, Slot},
+    view::*,
+};
 use chrono::{NaiveTime, Timelike, Utc};
 use chrono_tz::Tz;
 use codex_report::range::Range;
@@ -68,6 +73,7 @@ impl DateEditor {
         }
         Some(Period {
             days: None,
+            this_cycle: false,
             whole_days: self.whole,
             start: format!("{} {}", picked.start()?, times[0]),
             end: format!("{} {}", picked.end()?, times[1]),
@@ -115,24 +121,19 @@ impl Board {
 
     pub(crate) fn range_picker(&self, cx: &mut Context<Self>) -> Popover {
         let range = &self.prefs.range;
-        let label = self.t(if range.exact.is_some() {
-            "exact"
-        } else {
-            "custom"
-        });
+        let exact = range.exact.is_some() && !range.this_cycle;
+        let label = self.t(if exact { "exact" } else { "custom" });
         let trigger = Button::new("custom-dates")
             .rounded(CONTROL_RADIUS)
             .small()
             .icon(Icon::default().path("report/calendar_ltr.svg"))
             .label(label)
-            .when(range.exact.is_some(), |b| {
-                b.tooltip(self.t("exactRangeHint"))
-            })
+            .when(exact, |b| b.tooltip(self.t("exactRangeHint")))
             .ghost();
         let trigger = if self.custom {
             open_button(trigger, cx)
         } else {
-            selection(trigger, range.days.is_none(), cx)
+            selection(trigger, range.days.is_none() && !range.this_cycle, cx)
         };
         Popover::new("date-range")
             .trigger(trigger)
@@ -237,6 +238,18 @@ impl Board {
 
     pub(crate) fn range_description(&self) -> String {
         let period = &self.prefs.range;
+        if period.this_cycle {
+            let account = self.get(Slot::Account);
+            let cycle = &account["weekly_cycle"];
+            let mut text = format!("{}  →  {}", self.date(&cycle["start_at"]), self.t("now"));
+            if cycle["estimated"] == true {
+                text += &format!("  ·  {}", self.t("estimatedStart"));
+            }
+            if account["status"] != "ready" {
+                text += &format!("  ·  {}", self.t("localHistory"));
+            }
+            return text;
+        }
         if let Some([a, b]) = &period.exact {
             return format!(
                 "{}  →  {}",

@@ -84,8 +84,10 @@ impl Preferences {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Period {
-    /// Rolling shortcut in days, zero for all history. None means custom.
+    /// Rolling shortcut in days, zero for all history.
     pub days: Option<u64>,
+    /// Follow the account's weekly reset instead of a fixed pair of instants.
+    pub this_cycle: bool,
     /// Custom calendar dates follow the reporting boundary unless the user
     /// has chosen explicit local clock times.
     pub whole_days: bool,
@@ -99,6 +101,7 @@ impl Default for Period {
     fn default() -> Self {
         Self {
             days: Some(1),
+            this_cycle: false,
             whole_days: false,
             start: String::new(),
             end: String::new(),
@@ -125,6 +128,7 @@ impl Period {
             today.checked_sub_days(Days::new(days - 1)).unwrap_or(today)
         };
         self.days = Some(days);
+        self.this_cycle = false;
         self.whole_days = false;
         self.start = format!("{start} 00:00");
         self.end = format!("{today} 23:59");
@@ -133,10 +137,15 @@ impl Period {
     pub fn between(&mut self, a: DateTime<Utc>, b: DateTime<Utc>, zone: Tz) {
         let (a, b) = (a.min(b), a.max(b));
         self.days = None;
+        self.this_cycle = false;
         self.whole_days = false;
         self.start = a.with_timezone(&zone).format("%F %H:%M").to_string();
         self.end = b.with_timezone(&zone).format("%F %H:%M").to_string();
         self.exact = Some([a.to_rfc3339(), b.to_rfc3339()]);
+    }
+    pub fn cycle_to_now(&mut self, start: DateTime<Utc>, now: DateTime<Utc>, zone: Tz) {
+        self.between(start, now, zone);
+        self.this_cycle = true;
     }
     pub fn params(&self, cutoff: NaiveTime) -> Params {
         let mut q = Params::from([("price_mode".into(), self.price().into())]);
@@ -181,6 +190,40 @@ impl Period {
     }
 }
 
+pub fn cycle_start(account: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let cycle = &account["weekly_cycle"];
+    let start = stamp(&cycle["start_at"])?;
+    (start < now && now < stamp(&cycle["resets_at"])?).then_some(start)
+}
+
+fn codex_week(window: &Value) -> bool {
+    window["limit_id"] == "codex" && num(&window["window_minutes"]) == 10080.
+}
+
+// Reuse the valuation report's reset evidence, including early resets. Only
+// accept an archived window from the latest reading for this log directory.
+pub(crate) fn weekly_cycle(account: &Value, report: &Value) -> Option<Value> {
+    let saved = account["status"] != "ready";
+    let fetched = if saved {
+        "history_fetched_at"
+    } else {
+        "fetched_at"
+    };
+    if saved != (report["saved"] == true)
+        || (saved && account["history_directory_verified"] != true)
+        || stamp(&account[fetched])? != stamp(&report["fetched_at"])?
+    {
+        return None;
+    }
+    let week = rows(report, "windows")
+        .iter()
+        .find(|w| codex_week(w) && !w["cycle_start_at"].is_null())?;
+    Some(json!({
+        "start_at":week["cycle_start_at"], "resets_at":week["resets_at"],
+        "estimated":week["cycle_start_estimated"]
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Slot {
     Config,
@@ -216,6 +259,34 @@ pub enum Job {
 impl Job {
     pub fn run(self, s: State, requested: Instant) -> Result<Value> {
         let mut c = s.connection()?;
+        let mut read_account = |refresh, requested| -> Result<Value> {
+            let mut account = quota::query_quota(
+                &s.quota,
+                &mut c,
+                QuotaRequest::Account { refresh },
+                &Params::new(),
+                requested,
+            )?;
+            // The value request uses the local snapshot. It makes no account RPC.
+            let has_week = if account["status"] == "ready" {
+                rows(&account, "windows").iter().any(codex_week)
+            } else {
+                account["history_directory_verified"] == true
+            };
+            if has_week
+                && let Ok(report) = quota::query_quota(
+                    &s.quota,
+                    &mut c,
+                    QuotaRequest::Value,
+                    &Params::from([("include_credits".into(), "false".into())]),
+                    requested,
+                )
+                && let Some(cycle) = weekly_cycle(&account, &report)
+            {
+                account["weekly_cycle"] = cycle;
+            }
+            Ok(account)
+        };
         match self {
             Self::Config => {
                 let mut cfg = s.ui_config(&c)?;
@@ -230,18 +301,13 @@ impl Job {
                 Ok(cfg)
             }
             Self::Report(r, q) => report::query_report(&mut c, &s.config.timezone, r, &q),
+            Self::Quota(QuotaRequest::Account { refresh }, _) => read_account(refresh, requested),
             Self::Quota(r, q) => quota::query_quota(&s.quota, &mut c, r, &q, requested),
             Self::Scan { quota } => {
                 s.run_scan(true, None, None)?;
                 s.price_check.notify_one();
                 if quota {
-                    quota::query_quota(
-                        &s.quota,
-                        &mut c,
-                        QuotaRequest::Account { refresh: true },
-                        &Params::new(),
-                        Instant::now(),
-                    )
+                    read_account(true, Instant::now())
                 } else {
                     Ok(Value::Null)
                 }

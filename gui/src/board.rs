@@ -88,8 +88,13 @@ impl Board {
             prefs.page = Page::Overview;
         }
         if let Some(days) = prefs.range.days {
-            prefs.range.shortcut(days, today, None)
-        } else if prefs.range.validate(tz, prefs.cutoff()).is_err() {
+            prefs.range.shortcut(days, today, None);
+            // Keep a previously selected 90-day span as a custom range.
+            if days == 90 {
+                prefs.range.days = None;
+                prefs.range.whole_days = true;
+            }
+        } else if !prefs.range.this_cycle && prefs.range.validate(tz, prefs.cutoff()).is_err() {
             prefs.range.shortcut(1, today, None)
         }
         let labels = Labels::new(&prefs.lang);
@@ -345,22 +350,34 @@ impl Board {
         self.prefs.range.shortcut(days, self.today(), min);
         self.change_range(w, cx)
     }
-    pub fn change_range(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn select_cycle(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        if let Some(start) = cycle_start(self.get(Slot::Account), now) {
+            self.prefs.range.cycle_to_now(start, now, self.tz);
+            self.change_range(w, cx);
+        } else {
+            self.error(Some(Slot::Account), self.t("cycleUnavailable"), cx);
+        }
+    }
+    fn invalidate_usage(&mut self) {
         self.request_page = 0;
-        self.history_page = 0;
-        self.cycle = None;
-        self.custom = false;
-        self.feedback = None;
         for id in [
             Slot::Projects,
             Slot::Sessions,
             Slot::Session,
             Slot::Summary,
             Slot::Project,
-            Slot::Value,
-            Slot::History,
-            Slot::Readings,
         ] {
+            self.results.invalidate(id);
+        }
+    }
+    pub fn change_range(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_usage();
+        self.history_page = 0;
+        self.cycle = None;
+        self.custom = false;
+        self.feedback = None;
+        for id in [Slot::Value, Slot::History, Slot::Readings] {
             self.results.invalidate(id);
         }
         self.tables.reset();
@@ -398,6 +415,15 @@ impl Board {
         }
     }
     pub fn load(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Resolve the moving end once per report so details and exports use
+        // the same cutoff. Never query a saved cycle before checking the account.
+        if self.prefs.page.usage() && self.prefs.range.this_cycle {
+            let now = Utc::now();
+            let Some(start) = cycle_start(self.get(Slot::Account), now) else {
+                return;
+            };
+            self.prefs.range.cycle_to_now(start, now, self.tz);
+        }
         let q = self.prefs.report_params();
         match self.prefs.page {
             Page::Overview | Page::Ledger => {
@@ -636,8 +662,12 @@ impl Board {
                 return;
             }
             Slot::Account => {
-                self.replace_account(data);
-                self.load_quota(w, cx);
+                let cycle_changed = self.replace_account(data);
+                if cycle_changed && self.prefs.page.usage() {
+                    self.load(w, cx);
+                } else {
+                    self.load_quota(w, cx);
+                }
                 return;
             }
             Slot::Projects => {
@@ -694,7 +724,14 @@ impl Board {
             .report_changed(slot, self.get(slot), &data, self.prefs.range.grain());
         self.results.store(slot, data);
     }
-    fn replace_account(&mut self, data: Value) {
+    fn replace_account(&mut self, data: Value) -> bool {
+        // A reset or account switch can happen while settings or quota is open.
+        // Discard the prior period's reports and pending detail requests then too.
+        let cycle_changed = self.prefs.range.this_cycle
+            && self.get(Slot::Account)["weekly_cycle"] != data["weekly_cycle"];
+        if cycle_changed {
+            self.invalidate_usage();
+        }
         if self.get(Slot::Account)["reset_history_scope"] != data["reset_history_scope"] {
             self.clear_account();
         }
@@ -711,6 +748,7 @@ impl Board {
         );
         self.results.invalidate(Slot::Account);
         self.results.store(Slot::Account, data);
+        cycle_changed
     }
     fn clear_account(&mut self) {
         for id in [Slot::Usage, Slot::History, Slot::Readings, Slot::Value] {
